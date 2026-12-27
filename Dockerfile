@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1
 
 FROM node:20-alpine AS build
+RUN apk add --no-cache openssl
 WORKDIR /app
 
 # Install dependencies first so source changes reuse this layer.
@@ -19,6 +20,7 @@ COPY src ./src
 RUN npm run build
 
 FROM node:20-alpine AS runtime
+RUN apk add --no-cache openssl
 WORKDIR /app
 ENV NODE_ENV=production \
     TZ=America/Sao_Paulo \
@@ -27,11 +29,11 @@ ENV NODE_ENV=production \
 # Keep node_modules from the build stage: the same image runs the API, the
 # recurrence cron (dist/jobs/processRecurrences.js) and one-shot migrations
 # (prisma migrate deploy), so the Prisma CLI must be present at runtime.
-COPY --from=build /app/package.json /app/package-lock.json ./
-COPY --from=build /app/node_modules ./node_modules
-COPY --from=build /app/dist ./dist
-COPY --from=build /app/prisma ./prisma
-COPY --from=build /app/prisma.config.ts ./prisma.config.ts
+COPY --from=build --chown=node:node /app/package.json /app/package-lock.json ./
+COPY --from=build --chown=node:node /app/node_modules ./node_modules
+COPY --from=build --chown=node:node /app/dist ./dist
+COPY --from=build --chown=node:node /app/prisma ./prisma
+COPY --from=build --chown=node:node /app/prisma.config.ts ./prisma.config.ts
 
 USER node
 EXPOSE 3000
