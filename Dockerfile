@@ -10,7 +10,9 @@ RUN npm ci
 # Prisma client is generated into src/generated/prisma (see prisma/schema.prisma).
 COPY prisma ./prisma
 COPY prisma.config.ts ./
-RUN npx prisma generate
+RUN npx prisma generate \
+ && npx prisma -v \
+ && find node_modules/@prisma/engines -name "schema-engine*" -type f | grep -q .
 
 COPY tsconfig.json ./
 COPY src ./src
