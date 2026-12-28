@@ -88,9 +88,9 @@ const envSchema = z.object({
   // Optional read-only service token for a trusted MCP client that cannot complete OAuth
   // (for example, a private-network assistant). Store only SHA-256(token), never the token.
   // The token itself must start with rmcp_svc_ and carry at least 32 secret characters.
-  MCP_SERVICE_TOKEN_SHA256: z.string().regex(/^[a-fA-F0-9]{64}$/).optional(),
+  MCP_SERVICE_TOKEN_SHA256: z.preprocess((v) => (typeof v === 'string' && v.trim() === '' ? undefined : v), z.string().regex(/^[a-fA-F0-9]{64}$/).optional()),
   // Existing account the service token acts as. Required together with the hash above.
-  MCP_SERVICE_USER_EMAIL: z.string().email().optional(),
+  MCP_SERVICE_USER_EMAIL: z.preprocess((v) => (typeof v === 'string' && v.trim() === '' ? undefined : v), z.string().email().optional()),
 });
 
 function validateEnv() {
