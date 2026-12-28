@@ -27,6 +27,7 @@ model User {
 
   // User preferences
   displayName                 String?   @map("display_name")
+  avatarUrl                   String?   @map("avatar_url") @db.VarChar(2048)
   isPremium                   Boolean   @default(true) @map("is_premium")
   onboardingCompleted         Boolean   @default(false) @map("onboarding_completed")
   onboardingRestartedAt       DateTime? @map("onboarding_restarted_at")
