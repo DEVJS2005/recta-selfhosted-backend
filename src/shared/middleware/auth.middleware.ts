@@ -7,6 +7,8 @@ import { UnauthorizedError, InvalidTokenError, EmailNotVerifiedError, AppError }
 import { parseClientInfo } from '../http/client-telemetry.js';
 import { recordClientSeen } from '../services/client-telemetry.service.js';
 import { resolveMcpAccessToken } from '../auth/mcp-token.js';
+import { isMcpServiceToken, resolveMcpServiceUser } from '../auth/mcp-service-token.js';
+import { isInternalCall } from '../http/internal-call.js';
 import { isMethodAllowedForScopes, isRouteBlockedForMcp } from '../auth/mcp-access-policy.js';
 
 /**
@@ -80,6 +82,10 @@ export function authMiddleware(options: { requireEmailVerified?: boolean } = {})
       await authenticateMcp(request, reply, token);
       return;
     }
+    if (isMcpServiceToken(token)) {
+      await authenticateMcpService(request, reply, token);
+      return;
+    }
 
     // Resolve the auth subject from the token according to the configured mode.
     const authUser =
@@ -137,6 +143,24 @@ async function authenticateMcp(request: FastifyRequest, reply: FastifyReply, tok
   // tracked per connection instead (OAuthGrant.lastUsedAt).
 }
 
+/**
+ * Read-only service token for a trusted MCP client. Externally it reaches only POST /mcp;
+ * the MCP tools' internal app.inject() calls may then read the normal MCP-allowed routes.
+ */
+async function authenticateMcpService(request: FastifyRequest, reply: FastifyReply, token: string): Promise<void> {
+  const user = await resolveMcpServiceUser(token);
+  if (!user) throw new InvalidTokenError();
+  const routeUrl = request.routeOptions?.url;
+  if (routeUrl !== '/mcp' && !isInternalCall(request)) {
+    throw new InsufficientScopeError('This service token is only available through MCP');
+  }
+  assertMcpAccess(request, reply, ['read']);
+  request.authUser = { uid: user.firebaseUid, email: user.email, emailVerified: true };
+  request.authKind = 'mcp';
+  request.mcpScopes = ['read'];
+  request.mcpGrantId = 'service-token';
+}
+
 /** Blocklist and scope checks for a request carrying an MCP token (see mcp-access-policy.ts). */
 function assertMcpAccess(request: FastifyRequest, reply: FastifyReply, scopes: McpScope[] | null): void {
   const method = request.method;
@@ -157,7 +181,16 @@ function assertMcpAccess(request: FastifyRequest, reply: FastifyReply, scopes: M
  */
 export async function mcpAccessGuard(request: FastifyRequest, reply: FastifyReply): Promise<void> {
   const token = extractBearerToken(request);
-  if (!token?.startsWith(MCP_ACCESS_TOKEN_PREFIX)) return;
+  if (!token) return;
+  if (isMcpServiceToken(token)) {
+    const routeUrl = request.routeOptions?.url;
+    if (routeUrl !== '/mcp' && !isInternalCall(request)) {
+      throw new InsufficientScopeError('This service token is only available through MCP');
+    }
+    assertMcpAccess(request, reply, ['read']);
+    return;
+  }
+  if (!token.startsWith(MCP_ACCESS_TOKEN_PREFIX)) return;
   assertMcpAccess(request, reply, null);
   const ctx = await resolveMcpAccessToken(token, request.log);
   if (ctx) assertMcpAccess(request, reply, ctx.scopes);
