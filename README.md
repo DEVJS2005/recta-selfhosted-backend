@@ -86,6 +86,11 @@ Clients call `GET /auth/config` (public) to discover the mode before showing a l
 
 - In `.env` set: `FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`, `FIREBASE_PRIVATE_KEY` (private key with `\n` for newlines).
 
+Optional read-only MCP service token: with `MCP_ENABLED=true`, set
+`MCP_SERVICE_TOKEN_SHA256` to the SHA-256 hex digest of a strong `rmcp_svc_...` token and
+`MCP_SERVICE_USER_EMAIL` to an existing account. The token reaches only `POST /mcp` externally
+and MCP tools run with `read` scope. Rotate by replacing the digest and client token together.
+
 Other optional vars: `PORT` (default 3000), `REDIS_URL`, `SWAGGER_USERNAME`/`SWAGGER_PASSWORD`, `ALLOWED_ORIGINS`, `FIRST_RUN`. See `env.example`.
 
 > In production use `npm run db:deploy` (not `db:migrate`) to apply migrations, or set `FIRST_RUN=true` on the first boot to run them automatically, then remove it.

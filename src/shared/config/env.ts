@@ -85,6 +85,12 @@ const envSchema = z.object({
   MCP_ENABLED: booleanFromEnv(false),
   // Requests per window for one MCP connection (bucket separate from the apps' own limit).
   MCP_RATE_LIMIT_MAX: z.coerce.number().int().positive().default(120),
+  // Optional read-only service token for a trusted MCP client that cannot complete OAuth
+  // (for example, a private-network assistant). Store only SHA-256(token), never the token.
+  // The token itself must start with rmcp_svc_ and carry at least 32 secret characters.
+  MCP_SERVICE_TOKEN_SHA256: z.preprocess((v) => (typeof v === 'string' && v.trim() === '' ? undefined : v), z.string().regex(/^[a-fA-F0-9]{64}$/).optional()),
+  // Existing account the service token acts as. Required together with the hash above.
+  MCP_SERVICE_USER_EMAIL: z.preprocess((v) => (typeof v === 'string' && v.trim() === '' ? undefined : v), z.string().email().optional()),
 });
 
 function validateEnv() {
@@ -111,6 +117,11 @@ function validateEnv() {
   if (env.AUTH_MODE === 'local' && !env.AUTH_JWT_SECRET) {
     console.error('❌ AUTH_MODE=local requires AUTH_JWT_SECRET (min 32 chars).');
     console.error('   Generate one, e.g.: openssl rand -base64 48');
+    process.exit(1);
+  }
+
+  if (Boolean(env.MCP_SERVICE_TOKEN_SHA256) !== Boolean(env.MCP_SERVICE_USER_EMAIL)) {
+    console.error('❌ MCP_SERVICE_TOKEN_SHA256 and MCP_SERVICE_USER_EMAIL must be set together.');
     process.exit(1);
   }
 
