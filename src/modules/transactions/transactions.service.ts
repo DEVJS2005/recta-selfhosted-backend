@@ -55,6 +55,12 @@ function queueBudgetThresholdCheck(
  * @param input Transaction input data
  * @param userId Optional user ID - if provided, allows using personal accounts in shared household
  */
+/** A new card purchase is unpaid until its invoice is paid; other accounts default to paid. */
+export function defaultPaid(paid: boolean | undefined, accountType: string | undefined): boolean {
+  if (paid !== undefined) return paid;
+  return accountType !== AccountType.CREDIT;
+}
+
 export async function createTransaction(input: CreateTransactionInput, userId?: string) {
   // householdId must be provided (resolved in routes via ensurePersonalHousehold)
   if (!input.householdId) {
@@ -181,7 +187,7 @@ export async function createTransaction(input: CreateTransactionInput, userId?: 
   const isIncomeForBalance = (t: TransactionType) => t === TransactionType.INCOME;
 
   // Create transaction and update balance in a single transaction
-  const isPaid = input.paid !== undefined ? input.paid : true;
+  const isPaid = defaultPaid(input.paid, account?.type);
   const isSplit = input.isSplit === true && input.splits && input.splits.length > 0;
   
   const result = await prisma.$transaction(async (tx: Prisma.TransactionClient) => {
@@ -1288,7 +1294,7 @@ async function createBatchRows(householdId: string, transactionsData: BatchCreat
 
   const balanceChanges = new Map<string, number>();
   for (const t of transactionsData) {
-    const isPaid = t.paid !== undefined ? t.paid : true;
+    const isPaid = defaultPaid(t.paid, accountMap.get(t.accountId));
     if (isPaid) {
       const accountType = accountMap.get(t.accountId);
       if (accountType) {
@@ -1314,7 +1320,7 @@ async function createBatchRows(householdId: string, transactionsData: BatchCreat
           description: t.description,
           date: t.date,
           notes: t.notes,
-          paid: t.paid !== undefined ? t.paid : true,
+          paid: defaultPaid(t.paid, accountMap.get(t.accountId)),
           ...(t.recurringTransactionId && { recurringTransactionId: t.recurringTransactionId }),
           ...(t.installmentId && { installmentId: t.installmentId }),
           ...(t.installmentNumber && { installmentNumber: t.installmentNumber }),
