@@ -18,6 +18,7 @@ export async function getUserByFirebaseUid(firebaseUid: string) {
       firebaseUid: true,
       email: true,
       displayName: true,
+      avatarUrl: true,
       isPremium: true,
       onboardingCompleted: true,
       onboardingRestartedAt: true,
@@ -53,6 +54,7 @@ export async function getUserById(userId: string) {
       firebaseUid: true,
       email: true,
       displayName: true,
+      avatarUrl: true,
       isPremium: true,
       onboardingCompleted: true,
       onboardingRestartedAt: true,
@@ -87,6 +89,7 @@ export async function updateUserPreferences(
   // Prepare update data
   const updateData: any = {
     ...(input.displayName !== undefined && { displayName: input.displayName }),
+    ...(input.avatarUrl !== undefined && { avatarUrl: input.avatarUrl }),
     ...(input.onboardingCompleted !== undefined && {
       onboardingCompleted: input.onboardingCompleted,
     }),
@@ -117,6 +120,7 @@ export async function updateUserPreferences(
       firebaseUid: true,
       email: true,
       displayName: true,
+      avatarUrl: true,
       isPremium: true,
       onboardingCompleted: true,
       onboardingRestartedAt: true,

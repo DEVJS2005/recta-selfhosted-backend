@@ -35,6 +35,16 @@ export const dashboardPreferencesSchema = z.object({
  */
 export const updateUserPreferencesSchema = z.object({
   displayName: z.string().min(1).max(100).optional(),
+  // Avatar por URL: somente https (rejeita javascript:/data:); null remove.
+  avatarUrl: z
+    .string()
+    .max(2048)
+    .url()
+    .refine((value) => value.startsWith('https://'), {
+      message: 'avatarUrl must be an https URL',
+    })
+    .nullable()
+    .optional(),
   onboardingCompleted: z.boolean().optional(),
   onboardingRestartedAt: z.coerce.date().optional().nullable(),
   theme: z.enum(['light', 'dark']).optional(),

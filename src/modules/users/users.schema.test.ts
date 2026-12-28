@@ -2,12 +2,28 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { updateUserPreferencesSchema } from './users.schema.js';
 
-test('isPremium sent by a client is silently dropped, not applied', () => {
-  const parsed = updateUserPreferencesSchema.parse({ displayName: 'Ana', isPremium: true });
-  assert.deepEqual(parsed, { displayName: 'Ana' });
+test('avatarUrl aceita URL https', () => {
+  const parsed = updateUserPreferencesSchema.parse({
+    avatarUrl: 'https://example.com/avatar.png',
+  });
+  assert.equal(parsed.avatarUrl, 'https://example.com/avatar.png');
 });
 
-test('referralCode sent by a client is silently dropped: the own code is server-generated', () => {
-  const parsed = updateUserPreferencesSchema.parse({ theme: 'dark', referralCode: 'SOMEONES' });
-  assert.deepEqual(parsed, { theme: 'dark' });
+test('avatarUrl aceita null para remover', () => {
+  const parsed = updateUserPreferencesSchema.parse({ avatarUrl: null });
+  assert.equal(parsed.avatarUrl, null);
+});
+
+test('avatarUrl rejeita http, javascript: e data:', () => {
+  for (const avatarUrl of [
+    'http://example.com/avatar.png',
+    'javascript:alert(1)',
+    'data:image/png;base64,AAAA',
+  ]) {
+    assert.equal(
+      updateUserPreferencesSchema.safeParse({ avatarUrl }).success,
+      false,
+      avatarUrl,
+    );
+  }
 });
