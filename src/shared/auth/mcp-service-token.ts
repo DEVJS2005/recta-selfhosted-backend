@@ -6,8 +6,18 @@ export const MCP_SERVICE_TOKEN_PREFIX = 'rmcp_svc_';
 const MIN_SECRET_LENGTH = 32;
 
 export interface McpServiceTokenConfig {
+  /** SHA-256 of the read-only service token. */
   tokenSha256?: string;
+  /** SHA-256 of the separate read/write service token. */
+  writeTokenSha256?: string;
   userEmail?: string;
+}
+
+export type McpServiceScope = 'read' | 'write';
+
+export interface McpServiceIdentity {
+  user: McpServiceUser;
+  scopes: McpServiceScope[];
 }
 
 export interface McpServiceUser {
@@ -19,30 +29,69 @@ export function isMcpServiceToken(token: string): boolean {
   return token.startsWith(MCP_SERVICE_TOKEN_PREFIX);
 }
 
-/** Constant-time check against the SHA-256 configured in the environment. */
+function defaultConfig(): McpServiceTokenConfig {
+  return {
+    tokenSha256: env.MCP_SERVICE_TOKEN_SHA256,
+    writeTokenSha256: env.MCP_SERVICE_WRITE_TOKEN_SHA256,
+    userEmail: env.MCP_SERVICE_USER_EMAIL,
+  };
+}
+
+function hashMatches(actual: Buffer, expectedHex?: string): boolean {
+  if (!expectedHex) return false;
+  const expected = Buffer.from(expectedHex, 'hex');
+  return expected.length === actual.length && timingSafeEqual(actual, expected);
+}
+
+/**
+ * Scopes granted to a service token. The read and write tokens are separate credentials:
+ * configuring write access never upgrades the existing read-only token. Both hashes are
+ * compared for every well-formed token, and identical read/write hashes fail closed.
+ */
+export function getMcpServiceTokenScopes(
+  token: string,
+  config: McpServiceTokenConfig = defaultConfig()
+): McpServiceScope[] {
+  if (!config.userEmail || !isMcpServiceToken(token)) return [];
+  if (token.length < MCP_SERVICE_TOKEN_PREFIX.length + MIN_SECRET_LENGTH || token.length > 512) return [];
+  if (
+    config.tokenSha256 &&
+    config.writeTokenSha256 &&
+    config.tokenSha256.toLowerCase() === config.writeTokenSha256.toLowerCase()
+  ) return [];
+  const actual = createHash('sha256').update(token, 'utf8').digest();
+  const read = hashMatches(actual, config.tokenSha256);
+  const write = hashMatches(actual, config.writeTokenSha256);
+  if (write) return ['read', 'write'];
+  if (read) return ['read'];
+  return [];
+}
+
+/** Constant-time check against either configured service-token hash. */
 export function verifyMcpServiceToken(
   token: string,
-  config: McpServiceTokenConfig = {
-    tokenSha256: env.MCP_SERVICE_TOKEN_SHA256,
-    userEmail: env.MCP_SERVICE_USER_EMAIL,
-  }
+  config: McpServiceTokenConfig = defaultConfig()
 ): boolean {
-  if (!config.tokenSha256 || !config.userEmail || !isMcpServiceToken(token)) return false;
-  if (token.length < MCP_SERVICE_TOKEN_PREFIX.length + MIN_SECRET_LENGTH || token.length > 512) return false;
-  const actual = createHash('sha256').update(token, 'utf8').digest();
-  const expected = Buffer.from(config.tokenSha256, 'hex');
-  return expected.length === actual.length && timingSafeEqual(actual, expected);
+  return getMcpServiceTokenScopes(token, config).length > 0;
+}
+
+export async function resolveMcpServiceIdentity(
+  token: string,
+  config: McpServiceTokenConfig = defaultConfig(),
+  findUser: (email: string) => Promise<McpServiceUser | null> = async (email) =>
+    prisma.user.findUnique({ where: { email }, select: { firebaseUid: true, email: true } })
+): Promise<McpServiceIdentity | null> {
+  const scopes = getMcpServiceTokenScopes(token, config);
+  if (scopes.length === 0 || !config.userEmail) return null;
+  const user = await findUser(config.userEmail);
+  return user ? { user, scopes } : null;
 }
 
 export async function resolveMcpServiceUser(
   token: string,
-  config: McpServiceTokenConfig = {
-    tokenSha256: env.MCP_SERVICE_TOKEN_SHA256,
-    userEmail: env.MCP_SERVICE_USER_EMAIL,
-  },
+  config: McpServiceTokenConfig = defaultConfig(),
   findUser: (email: string) => Promise<McpServiceUser | null> = async (email) =>
     prisma.user.findUnique({ where: { email }, select: { firebaseUid: true, email: true } })
 ): Promise<McpServiceUser | null> {
-  if (!verifyMcpServiceToken(token, config) || !config.userEmail) return null;
-  return findUser(config.userEmail);
+  return (await resolveMcpServiceIdentity(token, config, findUser))?.user ?? null;
 }
