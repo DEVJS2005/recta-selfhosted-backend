@@ -89,7 +89,10 @@ const envSchema = z.object({
   // (for example, a private-network assistant). Store only SHA-256(token), never the token.
   // The token itself must start with rmcp_svc_ and carry at least 32 secret characters.
   MCP_SERVICE_TOKEN_SHA256: z.preprocess((v) => (typeof v === 'string' && v.trim() === '' ? undefined : v), z.string().regex(/^[a-fA-F0-9]{64}$/).optional()),
-  // Existing account the service token acts as. Required together with the hash above.
+  // Optional separate read/write service token, also stored only as SHA-256(token).
+  // It must differ from the read-only token; configuring it never upgrades that token.
+  MCP_SERVICE_WRITE_TOKEN_SHA256: z.preprocess((v) => (typeof v === 'string' && v.trim() === '' ? undefined : v), z.string().regex(/^[a-fA-F0-9]{64}$/).optional()),
+  // Existing account either service token acts as. Required with either hash above.
   MCP_SERVICE_USER_EMAIL: z.preprocess((v) => (typeof v === 'string' && v.trim() === '' ? undefined : v), z.string().email().optional()),
 });
 
@@ -120,8 +123,19 @@ function validateEnv() {
     process.exit(1);
   }
 
-  if (Boolean(env.MCP_SERVICE_TOKEN_SHA256) !== Boolean(env.MCP_SERVICE_USER_EMAIL)) {
-    console.error('❌ MCP_SERVICE_TOKEN_SHA256 and MCP_SERVICE_USER_EMAIL must be set together.');
+  if (
+    Boolean(env.MCP_SERVICE_TOKEN_SHA256 || env.MCP_SERVICE_WRITE_TOKEN_SHA256) !==
+    Boolean(env.MCP_SERVICE_USER_EMAIL)
+  ) {
+    console.error('❌ MCP_SERVICE_USER_EMAIL must be set with either MCP service-token hash.');
+    process.exit(1);
+  }
+  if (
+    env.MCP_SERVICE_TOKEN_SHA256 &&
+    env.MCP_SERVICE_WRITE_TOKEN_SHA256 &&
+    env.MCP_SERVICE_TOKEN_SHA256.toLowerCase() === env.MCP_SERVICE_WRITE_TOKEN_SHA256.toLowerCase()
+  ) {
+    console.error('❌ MCP read and write service tokens must be different credentials.');
     process.exit(1);
   }
 

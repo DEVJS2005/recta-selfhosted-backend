@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 
 process.env.DATABASE_URL ??= 'postgresql://test:test@localhost:5432/test';
 
-const { resolveMcpServiceUser, verifyMcpServiceToken } = await import('./mcp-service-token.js');
+const { getMcpServiceTokenScopes, resolveMcpServiceIdentity, resolveMcpServiceUser, verifyMcpServiceToken } = await import('./mcp-service-token.js');
 
 const token = `rmcp_svc_${'a'.repeat(43)}`;
 const config = {
@@ -27,4 +27,29 @@ test('service token verifies only against its configured hash and user', async (
   assert.equal(await resolveMcpServiceUser('rmcp_svc_wrong', config, async () => {
     throw new Error('must not lookup');
   }), null);
+});
+
+const writeToken = `rmcp_svc_${'b'.repeat(43)}`;
+const bothConfig = {
+  ...config,
+  writeTokenSha256: createHash('sha256').update(writeToken).digest('hex'),
+};
+
+test('write access requires its separate token and never upgrades the read token', async () => {
+  assert.deepEqual(getMcpServiceTokenScopes(token, bothConfig), ['read']);
+  assert.deepEqual(getMcpServiceTokenScopes(writeToken, bothConfig), ['read', 'write']);
+  assert.deepEqual(getMcpServiceTokenScopes(writeToken, config), []);
+  assert.equal(verifyMcpServiceToken(writeToken, bothConfig), true);
+
+  const identity = await resolveMcpServiceIdentity(writeToken, bothConfig, async (email) => ({
+    firebaseUid: 'local:owner',
+    email,
+  }));
+  assert.deepEqual(identity?.scopes, ['read', 'write']);
+});
+
+test('identical read/write hashes fail closed', () => {
+  const same = { ...config, writeTokenSha256: config.tokenSha256 };
+  assert.deepEqual(getMcpServiceTokenScopes(token, same), []);
+  assert.equal(verifyMcpServiceToken(token, same), false);
 });

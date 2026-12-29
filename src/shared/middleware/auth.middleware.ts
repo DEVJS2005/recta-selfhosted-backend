@@ -7,7 +7,7 @@ import { UnauthorizedError, InvalidTokenError, EmailNotVerifiedError, AppError }
 import { parseClientInfo } from '../http/client-telemetry.js';
 import { recordClientSeen } from '../services/client-telemetry.service.js';
 import { resolveMcpAccessToken } from '../auth/mcp-token.js';
-import { isMcpServiceToken, resolveMcpServiceUser } from '../auth/mcp-service-token.js';
+import { getMcpServiceTokenScopes, isMcpServiceToken, resolveMcpServiceIdentity } from '../auth/mcp-service-token.js';
 import { isInternalCall } from '../http/internal-call.js';
 import { isMethodAllowedForScopes, isRouteBlockedForMcp } from '../auth/mcp-access-policy.js';
 
@@ -144,21 +144,23 @@ async function authenticateMcp(request: FastifyRequest, reply: FastifyReply, tok
 }
 
 /**
- * Read-only service token for a trusted MCP client. Externally it reaches only POST /mcp;
- * the MCP tools' internal app.inject() calls may then read the normal MCP-allowed routes.
+ * Service token for a trusted MCP client. Externally it reaches only POST /mcp; the MCP
+ * tools' internal app.inject() calls may then use normal MCP-allowed routes within the
+ * token's scopes. Read and write are separate credentials.
  */
 async function authenticateMcpService(request: FastifyRequest, reply: FastifyReply, token: string): Promise<void> {
-  const user = await resolveMcpServiceUser(token);
-  if (!user) throw new InvalidTokenError();
+  const identity = await resolveMcpServiceIdentity(token);
+  if (!identity) throw new InvalidTokenError();
+  const { user, scopes } = identity;
   const routeUrl = request.routeOptions?.url;
   if (routeUrl !== '/mcp' && !isInternalCall(request)) {
     throw new InsufficientScopeError('This service token is only available through MCP');
   }
-  assertMcpAccess(request, reply, ['read']);
+  assertMcpAccess(request, reply, scopes);
   request.authUser = { uid: user.firebaseUid, email: user.email, emailVerified: true };
   request.authKind = 'mcp';
-  request.mcpScopes = ['read'];
-  request.mcpGrantId = 'service-token';
+  request.mcpScopes = scopes;
+  request.mcpGrantId = scopes.includes('write') ? 'service-token-write' : 'service-token-read';
 }
 
 /** Blocklist and scope checks for a request carrying an MCP token (see mcp-access-policy.ts). */
@@ -187,7 +189,7 @@ export async function mcpAccessGuard(request: FastifyRequest, reply: FastifyRepl
     if (routeUrl !== '/mcp' && !isInternalCall(request)) {
       throw new InsufficientScopeError('This service token is only available through MCP');
     }
-    assertMcpAccess(request, reply, ['read']);
+    assertMcpAccess(request, reply, getMcpServiceTokenScopes(token));
     return;
   }
   if (!token.startsWith(MCP_ACCESS_TOKEN_PREFIX)) return;
