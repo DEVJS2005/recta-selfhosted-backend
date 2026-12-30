@@ -1,6 +1,6 @@
 import { prisma } from '../../shared/db/prisma.js';
 import { addMonthsToMonth, monthRange, previousMonth } from '../../shared/utils/calendar-range.js';
-import { TransactionType, CategoryType, GENERAL_BUDGET_CATEGORY, getCategoriesByType } from '../../shared/enums/index.js';
+import { TransactionType, CategoryType, GENERAL_BUDGET_CATEGORY } from '../../shared/enums/index.js';
 import {
   bucketMonthlyTotals,
   monthWindowDateRange,
@@ -20,6 +20,7 @@ import type {
   FixedVsVariable,
   BudgetVsRealized,
   DashboardHeatmapDay,
+  DashboardDailyCashFlow,
 } from './dashboard.schema.js';
 import { isInvoicePayment, notInvoicePaymentSql } from '../transactions/invoice-payment.js';
 import { projectedInRange, summarizeProjected } from '../recurring-transactions/projected-occurrences.js';
@@ -64,7 +65,6 @@ export async function getDashboardOverview(query: DashboardOverviewQuery): Promi
     previousMonthTransactionsRaw,
     accounts,
     budgets,
-    recurringTransactionsRaw,
     last12MonthsData,
     heatmap,
   ] = await Promise.all([
@@ -92,10 +92,6 @@ export async function getDashboardOverview(query: DashboardOverviewQuery): Promi
         month: monthDates,
       },
     }),
-    // Recurring transactions (active)
-    prisma.recurringTransaction.findMany({
-      where: { householdId, isActive: true },
-    }),
     // Last 12 months aggregated (balance evolution); the last 6 feed the monthly comparison
     getMonthlyAggregates(householdId, 12, month),
     // Heatmap (daily spending)
@@ -105,15 +101,6 @@ export async function getDashboardOverview(query: DashboardOverviewQuery): Promi
   const cardById = new Map(accounts.map((a) => [a.id, a]));
   const currentMonthTransactions = currentMonthTransactionsRaw.filter((t) => inCompetenceMonth(t.date, month, t.accountId ? cardById.get(t.accountId) : null));
   const previousMonthTransactions = previousMonthTransactionsRaw.filter((t) => inCompetenceMonth(t.date, previousMonth(month), t.accountId ? cardById.get(t.accountId) : null));
-
-  // Infer transaction type from category for recurring transactions
-  const incomeCategories = getCategoriesByType(CategoryType.INCOME);
-  const recurringTransactions = recurringTransactionsRaw.map(rt => ({
-    ...rt,
-    type: incomeCategories.includes(rt.categoryName as any) 
-      ? TransactionType.INCOME 
-      : TransactionType.EXPENSE,
-  }));
 
   const projectedTransactions = (await projectedInRange(householdId, competenceQueryRange(month), currentMonthTransactionsRaw)).filter((t) => inCompetenceMonth(new Date(`${t.date}T00:00:00Z`), month, t.account));
   const projectedTotals = summarizeProjected(projectedTransactions);
@@ -138,11 +125,29 @@ export async function getDashboardOverview(query: DashboardOverviewQuery): Promi
   // Balance evolution (last 12 months)
   const balanceEvolution = formatBalanceEvolution(last12MonthsData);
 
-  // Fixed vs Variable
+  // Fixed vs Variable, on the headline basis (actual + projected): a projected
+  // recurring expense is fixed even before the daily job materializes it, and the
+  // projected list is already deduplicated against the actuals, so nothing counts twice.
   const fixedVsVariable = calculateFixedVsVariable(
     currentMonthTransactions,
-    recurringTransactions
+    projectedTransactions
   );
+
+  // Daily cash flow on that same basis (see buildDailyCashFlow).
+  const dailyCashFlow = buildDailyCashFlow(month, [
+    ...currentMonthTransactions.map((t) => ({
+      competenceDate: cardCompetenceDate(t.date, t.accountId ? cardById.get(t.accountId) : null),
+      type: t.type,
+      amount: t.amount.toNumber(),
+      attachmentUrl: t.attachmentUrl,
+    })),
+    ...projectedTransactions.map((t) => ({
+      competenceDate: cardCompetenceDate(new Date(`${t.date}T00:00:00Z`), t.account),
+      type: t.type,
+      amount: t.amount,
+      attachmentUrl: null,
+    })),
+  ]);
 
   // Budget vs Realized
   const budgetVsRealized = calculateBudgetVsRealized(
@@ -158,7 +163,12 @@ export async function getDashboardOverview(query: DashboardOverviewQuery): Promi
       totalIncome: summary.totalIncome + projectedTotals.income,
       totalExpense: summary.totalExpense + projectedTotals.expense,
       totalBalance: summary.balance + projectedTotals.balance,
-      transactions: projectedTransactions.map(({ account: _account, frequency: _frequency, isNext: _isNext, ...item }) => item),
+      // `date` is the occurrence (purchase) day; `competenceDate` is when it counts:
+      // the invoice due date for a card recurrence, the same day otherwise.
+      transactions: projectedTransactions.map(({ account, frequency: _frequency, isNext: _isNext, ...item }) => ({
+        ...item,
+        competenceDate: cardCompetenceDate(new Date(`${item.date}T00:00:00Z`), account).toISOString().slice(0, 10),
+      })),
     },
     trend,
     forecast,
@@ -166,6 +176,7 @@ export async function getDashboardOverview(query: DashboardOverviewQuery): Promi
     monthlyComparison,
     balanceEvolution,
     fixedVsVariable,
+    dailyCashFlow,
     budgetVsRealized,
     heatmap: heatmapData,
   };
@@ -403,19 +414,23 @@ function formatMonthLabel(month: string): string {
 }
 
 /**
- * Calculate fixed vs variable expenses
+ * Fixed vs variable expenses, on the headline basis (actual + projected, competence
+ * month): fixed is every recurring expense of the month — already materialized
+ * (linked to its rule, paid or pending) plus the projected occurrences the daily job
+ * has not created yet, which arrive deduplicated against the actuals — and variable
+ * is the remaining actual expense. fixed + variable is therefore
+ * `projected.totalExpense`, not a mix of purchase-date actuals with projections.
+ * Card purchases count in their invoice due month; the invoice payment never counts.
  */
-function calculateFixedVsVariable(
+export function calculateFixedVsVariable(
   transactions: Array<{
     type: string;
     amount: { toNumber: () => number } | number;
     attachmentUrl: string | null;
     recurringTransactionId: string | null;
   }>,
-  recurringTransactions: Array<{ id: string }>
+  projected: Array<{ type: string; amount: number }>
 ): FixedVsVariable {
-  const recurringIds = new Set(recurringTransactions.map(rt => rt.id));
-  
   let fixed = 0;
   let variable = 0;
 
@@ -424,20 +439,90 @@ function calculateFixedVsVariable(
 
     const amount = Math.abs(typeof t.amount === 'number' ? t.amount : t.amount.toNumber());
 
-    // If transaction is linked to a recurring transaction, it's fixed
-    if (t.recurringTransactionId && recurringIds.has(t.recurringTransactionId)) {
+    if (t.recurringTransactionId) {
       fixed += amount;
     } else {
       variable += amount;
     }
   }
+  for (const p of projected) {
+    if (p.type === TransactionType.EXPENSE) fixed += Math.abs(p.amount);
+  }
 
+  fixed = round2(fixed);
+  variable = round2(variable);
   const total = fixed + variable;
   return {
     fixed,
     variable,
     fixedPercentage: total > 0 ? (fixed / total) * 100 : 0,
     variablePercentage: total > 0 ? (variable / total) * 100 : 0,
+  };
+}
+
+/**
+ * Daily cash flow of `month` from entries already placed on their competence day
+ * (invoice due date for card purchases/projected card recurrences, the transaction
+ * day otherwise). Actual entries arrive in every paid state — a pending January bill
+ * is still January cash flow — and projected recurring occurrences arrive
+ * deduplicated against the actuals, so the series totals reconcile with
+ * `projected.totalIncome/totalExpense/totalBalance`. Invoice payments, transfers and
+ * allocations never count: the purchases they settle already sit on the due date.
+ * The balance accumulates from zero on the 1st; max/min are over that cumulative
+ * series including the zero opening. Pure.
+ */
+export function buildDailyCashFlow(
+  month: string,
+  entries: Array<{
+    competenceDate: Date;
+    type: string;
+    amount: number;
+    attachmentUrl: string | null;
+  }>
+): DashboardDailyCashFlow {
+  const [year, monthNum] = month.split('-').map(Number);
+  const daysInMonth = new Date(Date.UTC(year!, monthNum!, 0)).getUTCDate();
+  const data = Array.from({ length: daysInMonth }, (_, i) => ({
+    day: i + 1,
+    date: `${month}-${String(i + 1).padStart(2, '0')}`,
+    income: 0,
+    expense: 0,
+    balance: 0,
+  }));
+
+  for (const e of entries) {
+    if (!isReportable(e)) continue;
+    if (e.competenceDate.getUTCFullYear() !== year || e.competenceDate.getUTCMonth() + 1 !== monthNum) continue;
+    const day = data[e.competenceDate.getUTCDate() - 1];
+    if (!day) continue;
+    if (e.type === TransactionType.INCOME) day.income += Math.abs(e.amount);
+    else if (e.type === TransactionType.EXPENSE) day.expense += Math.abs(e.amount);
+  }
+
+  let running = 0;
+  let totalIncome = 0;
+  let totalExpense = 0;
+  let maxBalance = 0;
+  let minBalance = 0;
+  for (const day of data) {
+    day.income = round2(day.income);
+    day.expense = round2(day.expense);
+    totalIncome += day.income;
+    totalExpense += day.expense;
+    running = round2(running + day.income - day.expense);
+    day.balance = running;
+    if (running > maxBalance) maxBalance = running;
+    if (running < minBalance) minBalance = running;
+  }
+
+  return {
+    month,
+    totalIncome: round2(totalIncome),
+    totalExpense: round2(totalExpense),
+    balance: running,
+    maxBalance,
+    minBalance,
+    data,
   };
 }
 

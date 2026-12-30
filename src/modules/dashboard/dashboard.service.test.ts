@@ -41,6 +41,10 @@ test('card purchases count in invoice due month; the invoice payment never count
     assert.equal(overview.heatmap.data.find((d) => d.day === 10)?.amount, 100, 'spent on invoice due day');
     assert.equal(overview.heatmap.data.find((d) => d.day === 10)?.amount, 0, 'not on the payment day');
     assert.equal(overview.fixedVsVariable.variable, 100);
+    assert.equal(overview.dailyCashFlow.totalIncome, 1000);
+    assert.equal(overview.dailyCashFlow.totalExpense, 100, 'purchase once, payment never');
+    assert.equal(overview.dailyCashFlow.data.find((d) => d.day === 10)?.expense, 100, 'on the invoice due day');
+    assert.equal(overview.dailyCashFlow.balance, 900);
     assert.equal(overview.monthlyComparison.at(-1)?.expense, 100);
 
     const summary = await getTransactionSummary({ householdId, month: '2026-10' } as never);
@@ -80,7 +84,7 @@ test('forecast is next month actual+projected by competence, deduplicated (no pr
         // Previous month actuals must not be added on top of the recurrences.
         { householdId, accountId: checking.id, type: 'EXPENSE', categoryName: 'HOUSING', amount: 5000, date: dayAt(1, 10) },
         // Actual installment already launched on the card, competence next month.
-        { householdId, accountId: card.id, type: 'EXPENSE', categoryName: 'OTHER_EXPENSES', amount: 220.35, date: dayAt(2, 20), description: 'Parcela' },
+        { householdId, accountId: card.id, type: 'EXPENSE', categoryName: 'OTHER_EXPENSES', amount: 220.35, date: dayAt(2, 20), description: 'Parcela', paid: false },
       ],
     });
     await prisma.recurringTransaction.createMany({
@@ -106,6 +110,20 @@ test('forecast is next month actual+projected by competence, deduplicated (no pr
     assert.equal(nextOverview.summary.totalExpense, 220.35);
     assert.equal(nextOverview.projected.expense, 872.58);
     assert.equal(nextOverview.projected.totalExpense, 1092.93);
+    // Daily flow and fixed/variable sit on the same actual+projected basis: the
+    // pending installment and the projected Faculdade share the invoice due day (7th),
+    // the projected non-card recurrence lands on the 10th, nothing counts twice.
+    assert.equal(nextOverview.dailyCashFlow.totalExpense, 1092.93);
+    assert.equal(nextOverview.dailyCashFlow.data.find((d) => d.day === 7)?.expense, 398.36);
+    assert.equal(nextOverview.dailyCashFlow.data.find((d) => d.day === 10)?.expense, 694.57);
+    assert.equal(nextOverview.dailyCashFlow.balance, -1092.93);
+    assert.equal(nextOverview.dailyCashFlow.minBalance, -1092.93);
+    assert.equal(nextOverview.fixedVsVariable.fixed, 872.58);
+    assert.equal(nextOverview.fixedVsVariable.variable, 220.35);
+    assert.equal(
+      nextOverview.projected.transactions.find((t) => t.description === 'Faculdade')?.competenceDate,
+      `${next}-07`
+    );
 
     // A recurrence already materialized next month counts once (actual), not twice.
     const materialized = await prisma.recurringTransaction.create({

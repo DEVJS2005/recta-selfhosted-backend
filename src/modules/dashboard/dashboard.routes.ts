@@ -63,6 +63,7 @@ export async function dashboardRoutes(app: FastifyInstance) {
                           projected: { type: 'boolean' },
                           recurringTransactionId: { type: 'string' },
                           date: { type: 'string' },
+                          competenceDate: { type: 'string' },
                           type: { type: 'string' },
                           amount: { type: 'number' },
                           categoryName: { type: 'string' },
@@ -143,6 +144,30 @@ export async function dashboardRoutes(app: FastifyInstance) {
                     variable: { type: 'number' },
                     fixedPercentage: { type: 'number' },
                     variablePercentage: { type: 'number' },
+                  },
+                },
+                dailyCashFlow: {
+                  type: 'object',
+                  properties: {
+                    month: { type: 'string' },
+                    totalIncome: { type: 'number' },
+                    totalExpense: { type: 'number' },
+                    balance: { type: 'number' },
+                    maxBalance: { type: 'number' },
+                    minBalance: { type: 'number' },
+                    data: {
+                      type: 'array',
+                      items: {
+                        type: 'object',
+                        properties: {
+                          day: { type: 'number' },
+                          date: { type: 'string' },
+                          income: { type: 'number' },
+                          expense: { type: 'number' },
+                          balance: { type: 'number' },
+                        },
+                      },
+                    },
                   },
                 },
                 budgetVsRealized: {

@@ -84,7 +84,34 @@ export interface DashboardHeatmapDay {
 export interface DashboardProjected {
   income: number; expense: number; balance: number; count: number;
   totalIncome: number; totalExpense: number; totalBalance: number;
-  transactions: Array<{ id: string; projected: true; recurringTransactionId: string; date: string; type: string; amount: number; categoryName: string; description: string | null; accountId: string }>;
+  transactions: Array<{ id: string; projected: true; recurringTransactionId: string; date: string; competenceDate: string; type: string; amount: number; categoryName: string; description: string | null; accountId: string }>;
+}
+
+export interface DailyCashFlowDay {
+  day: number;
+  date: string;
+  income: number;
+  expense: number;
+  /** Cumulative income - expense from the 1st of the month through this day. */
+  balance: number;
+}
+
+/**
+ * Daily cash flow of the viewed month, on the same basis as the headline totals
+ * (`projected.totalIncome/totalExpense/totalBalance`): actual transactions in every
+ * paid state (pending included) plus projected recurring occurrences, deduplicated,
+ * card purchases on their invoice due date, invoice payments excluded. The balance
+ * accumulates from zero at the start of the month, so the last day's balance is the
+ * month balance; anchoring it to an account balance is the client's choice.
+ */
+export interface DashboardDailyCashFlow {
+  month: string;
+  totalIncome: number;
+  totalExpense: number;
+  balance: number;
+  maxBalance: number;
+  minBalance: number;
+  data: DailyCashFlowDay[];
 }
 export interface DashboardOverviewResponse {
   summary: DashboardSummary;
@@ -95,6 +122,7 @@ export interface DashboardOverviewResponse {
   monthlyComparison: MonthlyComparisonItem[];
   balanceEvolution: BalanceEvolutionItem[];
   fixedVsVariable: FixedVsVariable;
+  dailyCashFlow: DashboardDailyCashFlow;
   budgetVsRealized: BudgetVsRealized[];
   heatmap: {
     month: string;
