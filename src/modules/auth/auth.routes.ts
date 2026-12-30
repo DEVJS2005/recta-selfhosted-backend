@@ -291,11 +291,12 @@ export function assertRegistrationAllowed(
   }
 }
 
-function issueToken(firebaseUid: string, email: string) {
+function issueToken(firebaseUid: string, email: string, tokenVersion: number) {
   const ttlSeconds = Math.floor(env.AUTH_TOKEN_TTL_HOURS * 3600);
   const token = signJwt(
     // Local users own their server; treat email as verified (no mail flow exists).
-    { sub: firebaseUid, email, email_verified: true },
+    // tv binds the token to User.tokenVersion so a password reset revokes it.
+    { sub: firebaseUid, email, email_verified: true, tv: tokenVersion },
     env.AUTH_JWT_SECRET as string,
     ttlSeconds
   );
@@ -347,11 +348,11 @@ function registerLocalAuthRoutes(app: FastifyInstance) {
           passwordHash: hashPassword(password),
           displayName: displayName?.trim() || null,
         },
-        select: { id: true, firebaseUid: true, email: true },
+        select: { id: true, firebaseUid: true, email: true, tokenVersion: true },
       });
 
       const household = await getOrCreatePersonalHousehold(user.id, user.email);
-      const { token, expiresIn } = issueToken(user.firebaseUid, user.email);
+      const { token, expiresIn } = issueToken(user.firebaseUid, user.email, user.tokenVersion);
 
       return reply.code(201).send({
         success: true,
@@ -395,7 +396,7 @@ function registerLocalAuthRoutes(app: FastifyInstance) {
       // passwordHash is loaded only to verify the credential; it is never serialized.
       const user = await prisma.user.findUnique({
         where: { email: normalizedEmail },
-        select: { id: true, firebaseUid: true, email: true, passwordHash: true },
+        select: { id: true, firebaseUid: true, email: true, passwordHash: true, tokenVersion: true },
       });
       // Generic message either way to avoid leaking which emails exist.
       if (!user || !user.passwordHash || !verifyPassword(password, user.passwordHash)) {
@@ -403,7 +404,7 @@ function registerLocalAuthRoutes(app: FastifyInstance) {
       }
 
       const household = await getOrCreatePersonalHousehold(user.id, user.email);
-      const { token, expiresIn } = issueToken(user.firebaseUid, user.email);
+      const { token, expiresIn } = issueToken(user.firebaseUid, user.email, user.tokenVersion);
 
       return reply.send({
         success: true,
