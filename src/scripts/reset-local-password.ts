@@ -20,12 +20,16 @@ if (password.length < 8) {
   process.exit(2);
 }
 try {
-  const user = await prisma.user.findUnique({ where: { email } });
+  const user = await prisma.user.findUnique({ where: { email }, select: { id: true } });
   if (!user) {
     console.error(`no user with email ${email}`);
     process.exit(1);
   }
-  await prisma.user.update({ where: { email }, data: { passwordHash: hashPassword(password) } });
+  // Bumping tokenVersion revokes every local JWT issued before the reset.
+  await prisma.user.update({
+    where: { email },
+    data: { passwordHash: hashPassword(password), tokenVersion: { increment: 1 } },
+  });
   console.log(`password reset for ${email}`);
 } finally {
   await prisma.$disconnect();

@@ -10,6 +10,7 @@ import { resolveMcpAccessToken } from '../auth/mcp-token.js';
 import { getMcpServiceTokenScopes, isMcpServiceToken, resolveMcpServiceIdentity } from '../auth/mcp-service-token.js';
 import { isInternalCall } from '../http/internal-call.js';
 import { isMethodAllowedForScopes, isRouteBlockedForMcp } from '../auth/mcp-access-policy.js';
+import { prisma } from '../db/prisma.js';
 
 /**
  * Authenticated user context injected into requests
@@ -90,7 +91,7 @@ export function authMiddleware(options: { requireEmailVerified?: boolean } = {})
     // Resolve the auth subject from the token according to the configured mode.
     const authUser =
       env.AUTH_MODE === 'local'
-        ? verifyLocalToken(request, token)
+        ? await verifyLocalToken(request, token)
         : await verifyFirebaseToken(request, token);
 
     // Check email verification if required. In local mode this is governed by
@@ -135,6 +136,11 @@ async function authenticateMcp(request: FastifyRequest, reply: FastifyReply, tok
 
   assertMcpAccess(request, reply, ctx.scopes);
 
+  // Audit trail for MCP access (no token/email): grant, scopes, route.
+  request.log.info(
+    { authKind: 'mcp', grantId: ctx.grantId, scopes: ctx.scopes, method: request.method, route: request.routeOptions?.url },
+    'mcp access'
+  );
   request.authUser = { uid: ctx.user.firebaseUid, email: ctx.user.email, emailVerified: true };
   request.authKind = 'mcp';
   request.mcpScopes = ctx.scopes;
@@ -150,13 +156,24 @@ async function authenticateMcp(request: FastifyRequest, reply: FastifyReply, tok
  */
 async function authenticateMcpService(request: FastifyRequest, reply: FastifyReply, token: string): Promise<void> {
   const identity = await resolveMcpServiceIdentity(token);
-  if (!identity) throw new InvalidTokenError();
+  if (!identity) {
+    request.log.warn(
+      { authKind: 'mcp-service', method: request.method, route: request.routeOptions?.url },
+      'mcp service token rejected'
+    );
+    throw new InvalidTokenError();
+  }
   const { user, scopes } = identity;
   const routeUrl = request.routeOptions?.url;
   if (routeUrl !== '/mcp' && !isInternalCall(request)) {
     throw new InsufficientScopeError('This service token is only available through MCP');
   }
   assertMcpAccess(request, reply, scopes);
+  // Audit trail for service-token access (no token/email): scopes and route only.
+  request.log.info(
+    { authKind: 'mcp-service', scopes, method: request.method, route: request.routeOptions?.url },
+    'mcp service access'
+  );
   request.authUser = { uid: user.firebaseUid, email: user.email, emailVerified: true };
   request.authKind = 'mcp';
   request.mcpScopes = scopes;
@@ -235,19 +252,38 @@ async function verifyFirebaseToken(request: FastifyRequest, token: string): Prom
   };
 }
 
-/** Local mode: verify the backend's own HS256 JWT (self-host without Firebase, ADR-0004). */
-function verifyLocalToken(request: FastifyRequest, token: string): AuthUser {
+/**
+ * Local mode: verify the backend's own HS256 JWT (self-host without Firebase, ADR-0004),
+ * including revocation: the token's `tv` must match User.tokenVersion, so a password
+ * reset (which bumps tokenVersion) invalidates every previously issued token. Tokens
+ * without `tv` (issued before this change) are rejected; users sign in again once.
+ */
+async function verifyLocalToken(request: FastifyRequest, token: string): Promise<AuthUser> {
+  let payload;
   try {
-    const payload = verifyJwt(token, env.AUTH_JWT_SECRET as string);
-    return {
-      uid: payload.sub,
-      email: payload.email ?? '',
-      emailVerified: payload.email_verified ?? false,
-    };
+    payload = verifyJwt(token, env.AUTH_JWT_SECRET as string, {
+      maxTtlSeconds: Math.floor(env.AUTH_TOKEN_TTL_HOURS * 3600),
+    });
   } catch (error) {
     request.log.debug({ message: error instanceof Error ? error.message : String(error) }, 'Local token rejected');
     throw new InvalidTokenError();
   }
+  if (typeof payload.tv !== 'number') {
+    throw new InvalidTokenError();
+  }
+  const user = await prisma.user.findUnique({
+    where: { firebaseUid: payload.sub },
+    select: { tokenVersion: true },
+  });
+  if (!user || user.tokenVersion !== payload.tv) {
+    request.log.debug({ uid: payload.sub }, 'Local token revoked');
+    throw new InvalidTokenError();
+  }
+  return {
+    uid: payload.sub,
+    email: payload.email,
+    emailVerified: payload.email_verified ?? false,
+  };
 }
 
 /**

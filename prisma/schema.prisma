@@ -22,6 +22,9 @@ model User {
   email        String   @unique
   // Password hash (scrypt), only set for local-mode users. Null in Firebase mode.
   passwordHash String?  @map("password_hash")
+  // Local-JWT revocation counter: tokens carry it as `tv`; bumping it (password
+  // reset) invalidates every previously issued local token.
+  tokenVersion Int      @default(0) @map("token_version")
   createdAt    DateTime @default(now()) @map("created_at")
   updatedAt    DateTime @updatedAt @map("updated_at")
 

@@ -11,6 +11,10 @@ export interface McpServiceTokenConfig {
   /** SHA-256 of the separate read/write service token. */
   writeTokenSha256?: string;
   userEmail?: string;
+  /** Optional expiry of the read-only token (opt-in rotation deadline). */
+  tokenExpiresAt?: Date | string;
+  /** Optional expiry of the read/write token. */
+  writeTokenExpiresAt?: Date | string;
 }
 
 export type McpServiceScope = 'read' | 'write';
@@ -34,6 +38,8 @@ function defaultConfig(): McpServiceTokenConfig {
     tokenSha256: env.MCP_SERVICE_TOKEN_SHA256,
     writeTokenSha256: env.MCP_SERVICE_WRITE_TOKEN_SHA256,
     userEmail: env.MCP_SERVICE_USER_EMAIL,
+    tokenExpiresAt: env.MCP_SERVICE_TOKEN_EXPIRES_AT,
+    writeTokenExpiresAt: env.MCP_SERVICE_WRITE_TOKEN_EXPIRES_AT,
   };
 }
 
@@ -48,9 +54,17 @@ function hashMatches(actual: Buffer, expectedHex?: string): boolean {
  * configuring write access never upgrades the existing read-only token. Both hashes are
  * compared for every well-formed token, and identical read/write hashes fail closed.
  */
+function notExpired(expiresAt: Date | string | undefined, now: Date): boolean {
+  if (expiresAt === undefined) return true;
+  const at = expiresAt instanceof Date ? expiresAt : new Date(expiresAt);
+  // An unparseable expiry fails closed.
+  return Number.isFinite(at.getTime()) && now.getTime() < at.getTime();
+}
+
 export function getMcpServiceTokenScopes(
   token: string,
-  config: McpServiceTokenConfig = defaultConfig()
+  config: McpServiceTokenConfig = defaultConfig(),
+  now: Date = new Date()
 ): McpServiceScope[] {
   if (!config.userEmail || !isMcpServiceToken(token)) return [];
   if (token.length < MCP_SERVICE_TOKEN_PREFIX.length + MIN_SECRET_LENGTH || token.length > 512) return [];
@@ -60,8 +74,8 @@ export function getMcpServiceTokenScopes(
     config.tokenSha256.toLowerCase() === config.writeTokenSha256.toLowerCase()
   ) return [];
   const actual = createHash('sha256').update(token, 'utf8').digest();
-  const read = hashMatches(actual, config.tokenSha256);
-  const write = hashMatches(actual, config.writeTokenSha256);
+  const read = hashMatches(actual, config.tokenSha256) && notExpired(config.tokenExpiresAt, now);
+  const write = hashMatches(actual, config.writeTokenSha256) && notExpired(config.writeTokenExpiresAt, now);
   if (write) return ['read', 'write'];
   if (read) return ['read'];
   return [];
