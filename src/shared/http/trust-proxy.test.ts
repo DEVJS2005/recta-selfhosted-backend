@@ -22,6 +22,6 @@ test('proxy IP/CIDR allowlist is accepted', () => {
 
 test('bare true and garbage are rejected (never trust arbitrary XFF)', () => {
   for (const v of ['true', 'yes', 'on', 'proxy', '999.1.1.1', '10.0.0.0/33', '1.2.3.4, evil', '-1', '1.5']) {
-    assert.throws(() => parseTrustProxy(v), undefined, v);
+    assert.throws(() => parseTrustProxy(v), Error, v);
   }
 });
