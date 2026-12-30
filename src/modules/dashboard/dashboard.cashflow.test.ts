@@ -86,12 +86,16 @@ test('fixed vs variable: recurring bills launched by hand are fixed without the 
     { type: 'EXPENSE', amount: 503.86, attachmentUrl: null, recurringTransactionId: null, accountId: 'inter', categoryName: 'OTHER_EXPENSES', description: 'Compras Inter' },
     { type: 'EXPENSE', amount: 260, attachmentUrl: null, recurringTransactionId: null, accountId: 'nubank', categoryName: 'OTHER_EXPENSES', description: 'Compras Nubank' },
     { type: 'EXPENSE', amount: 178.01, attachmentUrl: null, recurringTransactionId: null, accountId: 'inter', categoryName: 'EDUCATION', description: 'Faculdade' },
-    { type: 'EXPENSE', amount: 694.57, attachmentUrl: null, recurringTransactionId: null, accountId: 'checking', categoryName: 'HOUSING', description: 'Recorrentes' },
+    { type: 'EXPENSE', amount: 629, attachmentUrl: null, recurringTransactionId: null, accountId: 'checking', categoryName: 'HOUSING', description: 'Recorrentes' },
+    // Launched with its installment counter: the rule is "Financiamento Caixa",
+    // and the " 2/420" suffix alone read this bill as variable (fixed 807.01).
+    { type: 'EXPENSE', amount: 65.57, attachmentUrl: null, recurringTransactionId: null, accountId: 'checking', categoryName: 'HOUSING', description: 'Financiamento Caixa 2/420' },
     { type: 'INCOME', amount: 2481.32, attachmentUrl: null, recurringTransactionId: null, accountId: 'checking', categoryName: 'SALARY', description: 'Salário' },
   ];
   const rules = [
     { id: 'r-faculdade', accountId: 'inter', categoryName: 'EDUCATION', description: 'Faculdade', amount: 178.01, frequency: 'MONTHLY' },
-    { id: 'r-recorrentes', accountId: 'checking', categoryName: 'HOUSING', description: 'Recorrentes', amount: 694.57, frequency: 'MONTHLY' },
+    { id: 'r-recorrentes', accountId: 'checking', categoryName: 'HOUSING', description: 'Recorrentes', amount: 629, frequency: 'MONTHLY' },
+    { id: 'r-financiamento', accountId: 'checking', categoryName: 'HOUSING', description: 'Financiamento Caixa', amount: 65.57, frequency: 'MONTHLY' },
     { id: 'r-salario', accountId: 'checking', categoryName: 'SALARY', description: 'Salário', amount: 2483.2, frequency: 'MONTHLY' },
   ];
   const result = calculateFixedVsVariable(actual, [], rules);

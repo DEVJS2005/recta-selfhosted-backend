@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { summarizeProjected, withoutMaterialized, type ProjectedOccurrence } from './projected-occurrences.js';
+import { normDescription, summarizeProjected, withoutMaterialized, type ProjectedOccurrence } from './projected-occurrences.js';
 
 const p = (over: Partial<ProjectedOccurrence> = {}): ProjectedOccurrence => ({
   id: 'r1:2027-01-27', projected: true, isNext: true, recurringTransactionId: 'r1',
@@ -65,4 +65,39 @@ test('linked entry on another day of the month dedupes; weekly window stays tigh
     recurringTransactionId: null }];
   assert.equal(withoutMaterialized([weekly], manualOn('2027-01-06')).length, 0);
   assert.equal(withoutMaterialized([weekly], manualOn('2027-01-11')).length, 1, 'next week is another occurrence');
+});
+
+test('normDescription drops only a trailing installment counter', () => {
+  for (const variant of [
+    'Financiamento Caixa 2/420',
+    'Financiamento Caixa (2/420)',
+    'Financiamento Caixa - 2/420',
+    '  FINANCIAMENTO CAIXA 3 / 420  ',
+  ]) {
+    assert.equal(normDescription(variant), 'financiamento caixa', variant);
+  }
+  // No counter, a counter mid-description, or another purchase: untouched.
+  assert.equal(normDescription('Financiamento Caixa'), 'financiamento caixa');
+  assert.equal(normDescription('Parcela 2/420 do financiamento'), 'parcela 2/420 do financiamento');
+  assert.equal(normDescription('Financiamento Banco 2/420'), 'financiamento banco');
+  assert.equal(normDescription(null), '');
+  assert.equal(normDescription(undefined), '');
+});
+
+test('manual installment launch materializes the projected occurrence', () => {
+  // January 2027 as deployed: rule "Financiamento Caixa" R$ 65.57, manual launch
+  // "Financiamento Caixa 2/420" — the suffix alone kept the projected twin alive
+  // (and the bill out of fixed expenses).
+  const projected = p({
+    id: 'r-fin:2027-01-18', recurringTransactionId: 'r-fin', date: '2027-01-18',
+    type: 'EXPENSE' as never, amount: 65.57, categoryName: 'HOUSING',
+    description: 'Financiamento Caixa',
+  });
+  const manual = [{ date: new Date('2027-01-18T00:00:00Z'), type: 'EXPENSE', amount: 65.57,
+    accountId: 'a1', categoryName: 'HOUSING', description: 'Financiamento Caixa 2/420',
+    recurringTransactionId: null }];
+  assert.deepEqual(withoutMaterialized([projected], manual), []);
+  // A different purchase with a counter still does not claim the occurrence.
+  const other = [{ ...manual[0], description: 'Financiamento Banco 2/420' }];
+  assert.deepEqual(withoutMaterialized([projected], other), [projected]);
 });
