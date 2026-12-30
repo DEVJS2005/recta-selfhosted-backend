@@ -36,9 +36,9 @@ const envSchema = z.object({
   // Whether local-mode auth requires a verified email. Self-host often has no mail
   // sender, so this defaults to false (unverified users can sign in).
   AUTH_REQUIRE_EMAIL_VERIFICATION: booleanFromEnv(false),
-  // Whether POST /auth/register accepts new local accounts. Keep true only until the
-  // owner account exists, then set false to close sign-ups on a self-hosted deploy.
-  AUTH_ALLOW_REGISTRATION: booleanFromEnv(true),
+  // Whether POST /auth/register accepts new local accounts. Fail-closed: set true
+  // only to create the owner account, then set false again before exposing the deploy.
+  AUTH_ALLOW_REGISTRATION: booleanFromEnv(false),
   // Public web API key of the backend's own Firebase project, advertised to clients via
   // GET /auth/config so a self-hosted 'firebase' backend can hand the app its credentials.
   AUTH_FIREBASE_WEB_API_KEY: z.string().optional(),
@@ -50,14 +50,19 @@ const envSchema = z.object({
 
   // Server
   PORT: z.coerce.number().default(3000),
-  NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
+  // Fail-closed: an unset NODE_ENV on a deploy must not enable dev behavior
+  // (permissive CORS, debug logs, exposed error details). Set development explicitly locally.
+  NODE_ENV: z.enum(['development', 'production', 'test']).default('production'),
 
   // Rate limiting
   // Higher limits for development to avoid issues during development
   RATE_LIMIT_MAX: z.coerce.number().default(process.env.NODE_ENV === 'development' ? 500 : 100),
   RATE_LIMIT_WINDOW_MS: z.coerce.number().default(60000),
 
-  // Swagger Documentation (optional - if not set, Swagger is unprotected)
+  // Swagger documentation is opt-in and off by default. In production it also
+  // requires both basic-auth credentials (validated below); half a credential
+  // pair is a startup error, never silently unprotected docs.
+  SWAGGER_ENABLED: booleanFromEnv(false),
   SWAGGER_USERNAME: z.string().optional(),
   SWAGGER_PASSWORD: z.string().optional(),
 
@@ -136,6 +141,15 @@ function validateEnv() {
     env.MCP_SERVICE_TOKEN_SHA256.toLowerCase() === env.MCP_SERVICE_WRITE_TOKEN_SHA256.toLowerCase()
   ) {
     console.error('❌ MCP read and write service tokens must be different credentials.');
+    process.exit(1);
+  }
+
+  if (Boolean(env.SWAGGER_USERNAME) !== Boolean(env.SWAGGER_PASSWORD)) {
+    console.error('❌ SWAGGER_USERNAME and SWAGGER_PASSWORD must be set together.');
+    process.exit(1);
+  }
+  if (env.SWAGGER_ENABLED && env.NODE_ENV === 'production' && !env.SWAGGER_USERNAME) {
+    console.error('❌ SWAGGER_ENABLED in production requires SWAGGER_USERNAME and SWAGGER_PASSWORD.');
     process.exit(1);
   }
 

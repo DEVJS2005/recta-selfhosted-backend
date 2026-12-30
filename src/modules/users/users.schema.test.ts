@@ -14,6 +14,19 @@ test('avatarUrl aceita null para remover', () => {
   assert.equal(parsed.avatarUrl, null);
 });
 
+test('avatarUrl rejeita credenciais embutidas (userinfo)', () => {
+  for (const avatarUrl of [
+    'https://user:pass@example.com/avatar.png',
+    'https://example.com@evil.example/avatar.png',
+  ]) {
+    assert.equal(
+      updateUserPreferencesSchema.safeParse({ avatarUrl }).success,
+      false,
+      avatarUrl,
+    );
+  }
+});
+
 test('avatarUrl rejeita http, javascript: e data:', () => {
   for (const avatarUrl of [
     'http://example.com/avatar.png',
