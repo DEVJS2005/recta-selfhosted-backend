@@ -17,6 +17,7 @@ import { isUniqueViolation } from './idempotency.js';
 import { transactionsForAccount } from './account-filter.js';
 import { clientAttachmentUrl, invoicePaymentCardId, isInvoicePayment, notInvoicePayment, notInvoicePaymentSql } from './invoice-payment.js';
 import { computeInvoiceBreakdown } from './invoice-totals.js';
+import { roundMoney } from '../../shared/utils/money.js';
 import { isAccountInScope, type ScopeMember } from './account-scope.js';
 import { applyTransfer, applyAllocation, applyDeallocation, recalculateCreditCardLimit, recalculateCreditCardLimits, updateBalanceForNormalTransaction } from '../../shared/services/balance.service.js';
 import {
@@ -1796,7 +1797,7 @@ export async function calculateCreditCardInvoice(
   });
 
   // Total invoice = previous balance + current net expenses (expenses - income) - current payments
-  const invoiceTotal = previousBalance + currentNetExpenses - currentPaymentsTotal;
+  const invoiceTotal = roundMoney(previousBalance + currentNetExpenses - currentPaymentsTotal);
 
   // Get invoice transactions (purchases + payments) with pagination
   const limit = pagination?.limit || 50;
@@ -1847,7 +1848,7 @@ export async function calculateCreditCardInvoice(
     select: { date: true, type: true, amount: true, accountId: true, categoryName: true, description: true, recurringTransactionId: true },
   });
   const projectedTransactions = await projectedInRange(householdId, period, existingInPeriod, accountId);
-  const projectedTotal = projectedTransactions.reduce((sum, t) => sum + (t.type === TransactionType.INCOME ? -Math.abs(t.amount) : Math.abs(t.amount)), 0);
+  const projectedTotal = roundMoney(projectedTransactions.reduce((sum, t) => sum + (t.type === TransactionType.INCOME ? -Math.abs(t.amount) : Math.abs(t.amount)), 0));
 
   return {
     data: {
@@ -1865,7 +1866,7 @@ export async function calculateCreditCardInvoice(
       })),
       projectedTransactions: projectedTransactions.map(({ account: _account, frequency: _frequency, isNext: _isNext, ...item }) => item),
       projectedTotal,
-      totalWithProjected: Math.max(0, invoiceTotal + projectedTotal),
+      totalWithProjected: roundMoney(Math.max(0, invoiceTotal + projectedTotal)),
     },
     pagination: {
       nextCursor,
@@ -1944,9 +1945,8 @@ export async function payCreditCardInvoice(input: PayInvoiceInput) {
     });
 
     // Total restante = saldo anterior + despesas líquidas do período (expenses - income) - pagamentos já feitos neste período
-    const invoiceRemaining = Math.max(
-      0,
-      invoicePreviousBalance + invoiceCurrentNetExpenses - invoiceCurrentPaymentsTotal
+    const invoiceRemaining = roundMoney(
+      Math.max(0, invoicePreviousBalance + invoiceCurrentNetExpenses - invoiceCurrentPaymentsTotal)
     );
 
     const invoice = {

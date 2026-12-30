@@ -1,6 +1,7 @@
 import type { Prisma, PrismaClient } from '../../generated/prisma/client.js';
 import { CategoryType, TransactionType, getCategoriesByType } from '../../shared/enums/index.js';
 import type { CalendarRange } from '../../shared/utils/calendar-range.js';
+import { roundMoney } from '../../shared/utils/money.js';
 
 type Db = Prisma.TransactionClient | PrismaClient;
 
@@ -27,10 +28,12 @@ export interface CardAmountGroup {
  * category never counted, so their groups are skipped.
  */
 export function netCardExpenses(groups: CardAmountGroup[]): number {
-  return groups.reduce((sum, g) => {
-    if (!g.categoryName) return sum;
-    return isCardCredit(g.type, g.categoryName) ? sum - g.amount : sum + g.amount;
-  }, 0);
+  return roundMoney(
+    groups.reduce((sum, g) => {
+      if (!g.categoryName) return sum;
+      return isCardCredit(g.type, g.categoryName) ? sum - g.amount : sum + g.amount;
+    }, 0)
+  );
 }
 
 export interface InvoiceBreakdownParams {
@@ -118,7 +121,7 @@ export async function computeInvoiceBreakdown(db: Db, p: InvoiceBreakdownParams)
 
   if (previousCount > 0) {
     // All net spending before the period minus the payments of earlier invoices
-    previousBalance = Math.max(0, netCardExpenses(toGroups(previousGroups)) - previousPaymentsTotal);
+    previousBalance = roundMoney(Math.max(0, netCardExpenses(toGroups(previousGroups)) - previousPaymentsTotal));
   } else {
     // No history before the period: the opening debt is the part of the current balance that no
     // transaction explains. Every card transaction counts, not only the ones in this period: a
@@ -133,11 +136,11 @@ export async function computeInvoiceBreakdown(db: Db, p: InvoiceBreakdownParams)
     const allPaymentsTotal = cardPayments.reduce((sum, t) => sum + t.amount.toNumber(), 0);
     const openingDebt = p.cardBalance - netCardExpenses(toGroups(allGroups)) + allPaymentsTotal;
     const alreadyDue = p.dueDate && p.today ? p.dueDate < p.today : false;
-    previousBalance = alreadyDue ? 0 : Math.max(0, openingDebt - previousPaymentsTotal);
+    previousBalance = alreadyDue ? 0 : roundMoney(Math.max(0, openingDebt - previousPaymentsTotal));
   }
 
   const currentNetExpenses = netCardExpenses(toGroups(currentGroups));
-  const currentPaymentsTotal = currentPayments.reduce((sum, t) => sum + t.amount.toNumber(), 0);
+  const currentPaymentsTotal = roundMoney(currentPayments.reduce((sum, t) => sum + t.amount.toNumber(), 0));
 
   return { previousBalance, currentNetExpenses, currentPayments, currentPaymentsTotal };
 }
