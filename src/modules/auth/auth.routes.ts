@@ -336,7 +336,7 @@ function registerLocalAuthRoutes(app: FastifyInstance) {
       };
       const normalizedEmail = email.trim().toLowerCase();
 
-      const existing = await prisma.user.findUnique({ where: { email: normalizedEmail } });
+      const existing = await prisma.user.findUnique({ where: { email: normalizedEmail }, select: { id: true } });
       if (existing) {
         throw new ConflictError('An account with this email already exists.');
       }
@@ -393,6 +393,7 @@ function registerLocalAuthRoutes(app: FastifyInstance) {
       const { email, password } = request.body as { email: string; password: string };
       const normalizedEmail = email.trim().toLowerCase();
 
+      // passwordHash is loaded only to verify the credential; it is never serialized.
       const user = await prisma.user.findUnique({
         where: { email: normalizedEmail },
         select: { id: true, firebaseUid: true, email: true, passwordHash: true, tokenVersion: true },

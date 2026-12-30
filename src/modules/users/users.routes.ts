@@ -165,6 +165,7 @@ export async function userRoutes(app: FastifyInstance) {
       // Use getUserByFirebaseUid from users.service (not from authorization middleware)
       const user = await prisma.user.findUnique({
         where: { firebaseUid: authUser.uid },
+        select: { id: true },
       });
       
       if (!user) {
@@ -208,6 +209,7 @@ export async function userRoutes(app: FastifyInstance) {
       // Use findUnique instead of upsert for deletion - we don't want to create user if it doesn't exist
       const user = await prisma.user.findUnique({
         where: { firebaseUid: authUser.uid },
+        select: { id: true },
       });
       
       if (!user) {

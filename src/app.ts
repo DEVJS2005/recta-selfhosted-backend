@@ -4,14 +4,13 @@ import cors from '@fastify/cors';
 import helmet from '@fastify/helmet';
 import rateLimit from '@fastify/rate-limit';
 import { rateLimitKey } from './shared/http/rate-limit-key.js';
-import { registerRequestLogging } from './shared/http/request-log.js';
+import { LOG_REDACT_PATHS, registerRequestLogging } from './shared/http/request-log.js';
 import { registerEmptyJsonBodyParser } from './shared/http/empty-json-body.js';
 import swagger from '@fastify/swagger';
 import swaggerUi from '@fastify/swagger-ui';
 
-import { env, isProduction } from './shared/config/env.js';
+import { env, isProduction, trustProxy } from './shared/config/env.js';
 import { isOriginAllowed, isPublicCorsPath } from './shared/http/cors-origin.js';
-import { MCP_RATE_LIMIT_KEY_PREFIX } from './shared/http/rate-limit-key.js';
 import { isInternalCall } from './shared/http/internal-call.js';
 import { mcpAccessGuard } from './shared/middleware/auth.middleware.js';
 import { CLIENT_TELEMETRY_HEADERS, formatClientTag, parseClientInfo } from './shared/http/client-telemetry.js';
@@ -47,6 +46,8 @@ export async function buildApp(): Promise<FastifyInstance> {
   const app = Fastify({
     logger: {
       level: isProduction ? 'info' : 'debug',
+      // Credentials/tokens must never reach the logs, even inside error objects.
+      redact: { paths: [...LOG_REDACT_PATHS], censor: '[redacted]' },
       transport: isProduction
         ? undefined
         : {
@@ -57,7 +58,8 @@ export async function buildApp(): Promise<FastifyInstance> {
             },
           },
     },
-    trustProxy: true,
+    // Only the proxies named by TRUST_PROXY may set X-Forwarded-For (default: none).
+    trustProxy,
     // One line per failed/slow request instead of two per request (see request-log.ts).
     disableRequestLogging: true,
   });
@@ -119,7 +121,8 @@ export async function buildApp(): Promise<FastifyInstance> {
     encodings: ['br', 'gzip'],
   });
 
-  // Swagger/OpenAPI Documentation
+  // Swagger/OpenAPI documentation: opt-in only (SWAGGER_ENABLED), off by default.
+  if (env.SWAGGER_ENABLED) {
   await app.register(swagger, {
     openapi: {
       openapi: '3.0.0',
@@ -204,6 +207,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     },
     transformSpecificationClone: true,
   });
+  }
 
   // CORS
   // The app's own rules (recta.app origins, with credentials) everywhere, except the OAuth
@@ -251,10 +255,11 @@ export async function buildApp(): Promise<FastifyInstance> {
   // Rate limiting
   await app.register(rateLimit, {
     timeWindow: env.RATE_LIMIT_WINDOW_MS,
-    // Per user when the request carries a token, per IP otherwise (see rateLimitKey)
-    keyGenerator: (request) => rateLimitKey(request.headers.authorization, request.ip),
-    // Remote MCP connections get their own bucket size (see rateLimitKey).
-    max: (_request, key) => (key.startsWith(MCP_RATE_LIMIT_KEY_PREFIX) ? env.MCP_RATE_LIMIT_MAX : env.RATE_LIMIT_MAX),
+    // Per client IP only: an unverified token subject must never mint a bucket
+    // (see rate-limit-key.ts). request.ip is trustworthy per TRUST_PROXY.
+    keyGenerator: (request) => rateLimitKey(request.ip),
+    // The MCP endpoint gets its own (larger) per-IP bucket size.
+    max: (request) => (request.routeOptions?.url === '/mcp' ? env.MCP_RATE_LIMIT_MAX : env.RATE_LIMIT_MAX),
     // The MCP tools call the API through app.inject(): the outer /mcp request already counted.
     allowList: (request) => isInternalCall(request),
   });
@@ -270,7 +275,7 @@ export async function buildApp(): Promise<FastifyInstance> {
   app.addHook('onRequest', mcpAccessGuard);
 
   // Protect Swagger endpoints (UI and JSON spec) with basic auth if configured
-  if (env.SWAGGER_USERNAME && env.SWAGGER_PASSWORD) {
+  if (env.SWAGGER_ENABLED && env.SWAGGER_USERNAME && env.SWAGGER_PASSWORD) {
     app.addHook('onRequest', async (request, reply) => {
       // Protect all /docs/* routes
       if (request.url.startsWith('/docs')) {
@@ -298,8 +303,9 @@ export async function buildApp(): Promise<FastifyInstance> {
     return {
       name: 'Recta API',
       version: '1.0.0',
-      documentation: '/docs',
-      openApiSpec: '/docs/json',
+      ...(env.SWAGGER_ENABLED
+        ? { documentation: '/docs', openApiSpec: '/docs/json' }
+        : {}),
     };
   });
 

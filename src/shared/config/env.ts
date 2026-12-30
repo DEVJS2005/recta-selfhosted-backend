@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { parseTrustProxy } from '../http/trust-proxy.js';
 
 /**
  * Boolean env parser that treats "false"/"0"/"no"/"off"/"" as false. `z.coerce.boolean()`
@@ -37,9 +38,9 @@ const envSchema = z.object({
   // Whether local-mode auth requires a verified email. Self-host often has no mail
   // sender, so this defaults to false (unverified users can sign in).
   AUTH_REQUIRE_EMAIL_VERIFICATION: booleanFromEnv(false),
-  // Whether POST /auth/register accepts new local accounts. Keep true only until the
-  // owner account exists, then set false to close sign-ups on a self-hosted deploy.
-  AUTH_ALLOW_REGISTRATION: booleanFromEnv(true),
+  // Whether POST /auth/register accepts new local accounts. Fail-closed: set true
+  // only to create the owner account, then set false again before exposing the deploy.
+  AUTH_ALLOW_REGISTRATION: booleanFromEnv(false),
   // Public web API key of the backend's own Firebase project, advertised to clients via
   // GET /auth/config so a self-hosted 'firebase' backend can hand the app its credentials.
   AUTH_FIREBASE_WEB_API_KEY: z.string().optional(),
@@ -51,14 +52,24 @@ const envSchema = z.object({
 
   // Server
   PORT: z.coerce.number().default(3000),
-  NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
+  // Fail-closed: an unset NODE_ENV on a deploy must not enable dev behavior
+  // (permissive CORS, debug logs, exposed error details). Set development explicitly locally.
+  NODE_ENV: z.enum(['development', 'production', 'test']).default('production'),
 
   // Rate limiting
   // Higher limits for development to avoid issues during development
   RATE_LIMIT_MAX: z.coerce.number().default(process.env.NODE_ENV === 'development' ? 500 : 100),
   RATE_LIMIT_WINDOW_MS: z.coerce.number().default(60000),
+  // Which proxies may set X-Forwarded-For (request.ip / rate-limit bucket).
+  // Unset/false: trust nobody, use the socket address. A hop count (e.g. "1"
+  // behind one reverse proxy) or a comma-separated list of proxy IPs/CIDRs.
+  // Bare "true" (trust any XFF) is rejected at startup. See trust-proxy.ts.
+  TRUST_PROXY: z.string().optional(),
 
-  // Swagger Documentation (optional - if not set, Swagger is unprotected)
+  // Swagger documentation is opt-in and off by default. In production it also
+  // requires both basic-auth credentials (validated below); half a credential
+  // pair is a startup error, never silently unprotected docs.
+  SWAGGER_ENABLED: booleanFromEnv(false),
   SWAGGER_USERNAME: z.string().optional(),
   SWAGGER_PASSWORD: z.string().optional(),
 
@@ -144,6 +155,21 @@ function validateEnv() {
     process.exit(1);
   }
 
+  // TRUST_PROXY must parse to a safe value; an arbitrary XFF must never be trusted.
+  try {
+    parseTrustProxy(env.TRUST_PROXY);
+  } catch (error) {
+    console.error(`❌ Invalid TRUST_PROXY: ${error instanceof Error ? error.message : String(error)}`);
+    process.exit(1);
+  }
+  if (Boolean(env.SWAGGER_USERNAME) !== Boolean(env.SWAGGER_PASSWORD)) {
+    console.error('❌ SWAGGER_USERNAME and SWAGGER_PASSWORD must be set together.');
+    process.exit(1);
+  }
+  if (env.SWAGGER_ENABLED && env.NODE_ENV === 'production' && !env.SWAGGER_USERNAME) {
+    console.error('❌ SWAGGER_ENABLED in production requires SWAGGER_USERNAME and SWAGGER_PASSWORD.');
+    process.exit(1);
+  }
   if (env.MCP_SERVICE_TOKEN_EXPIRES_AT && !env.MCP_SERVICE_TOKEN_SHA256) {
     console.error('❌ MCP_SERVICE_TOKEN_EXPIRES_AT requires MCP_SERVICE_TOKEN_SHA256.');
     process.exit(1);
@@ -171,6 +197,9 @@ function validateEnv() {
 }
 
 export const env = validateEnv();
+
+/** Parsed TRUST_PROXY for Fastify's trustProxy option (validated in validateEnv). */
+export const trustProxy = parseTrustProxy(env.TRUST_PROXY);
 
 export const isProduction = env.NODE_ENV === 'production';
 export const isDevelopment = env.NODE_ENV === 'development';
