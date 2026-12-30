@@ -44,6 +44,35 @@ export async function dashboardRoutes(app: FastifyInstance) {
                     balance: { type: 'number' },
                   },
                 },
+                projected: {
+                  type: 'object',
+                  properties: {
+                    income: { type: 'number' },
+                    expense: { type: 'number' },
+                    balance: { type: 'number' },
+                    count: { type: 'number' },
+                    totalIncome: { type: 'number' },
+                    totalExpense: { type: 'number' },
+                    totalBalance: { type: 'number' },
+                    transactions: {
+                      type: 'array',
+                      items: {
+                        type: 'object',
+                        properties: {
+                          id: { type: 'string' },
+                          projected: { type: 'boolean' },
+                          recurringTransactionId: { type: 'string' },
+                          date: { type: 'string' },
+                          type: { type: 'string' },
+                          amount: { type: 'number' },
+                          categoryName: { type: 'string' },
+                          description: { type: ['string', 'null'] },
+                          accountId: { type: 'string' },
+                        },
+                      },
+                    },
+                  },
+                },
                 trend: {
                   type: 'object',
                   properties: {
