@@ -1,5 +1,5 @@
 import { prisma } from '../../shared/db/prisma.js';
-import { monthRange, previousMonth } from '../../shared/utils/calendar-range.js';
+import { addMonthsToMonth, monthRange, previousMonth } from '../../shared/utils/calendar-range.js';
 import { TransactionType, CategoryType, GENERAL_BUDGET_CATEGORY, getCategoriesByType } from '../../shared/enums/index.js';
 import {
   bucketMonthlyTotals,
@@ -124,8 +124,9 @@ export async function getDashboardOverview(query: DashboardOverviewQuery): Promi
   // Calculate trend
   const trend = calculateTrend(summary, previousSummary);
 
-  // Calculate forecast (based on last month + recurring)
-  const forecast = calculateForecast(previousSummary, recurringTransactions, month, summary.balance);
+  // Forecast: each of the next 6 months is that month's actuals plus its projected
+  // recurring occurrences (deduplicated, card competence by invoice due date).
+  const forecast = await calculateForecast(householdId, month, summary.balance, cardById);
 
   // Calculate category breakdown
   const categoryBreakdown = calculateCategoryBreakdown(currentMonthTransactions);
@@ -229,125 +230,79 @@ function calculateTrend(current: DashboardSummary, previous: DashboardSummary): 
   };
 }
 
+const round2 = (n: number) => Math.round(n * 100) / 100;
+
 /**
- * Calculate forecast for next month, plus a 6-month-forward projection.
+ * Forecast for the next month, plus a 6-month-forward projection.
+ *
+ * Each forecast month is that month's own actual transactions plus its projected
+ * recurring occurrences, deduplicated against the actuals and bucketed by competence
+ * (card purchases/recurrences count in their invoice due month). The previous month's
+ * actuals are NOT added on top of the recurrences: a recurring bill already sits in
+ * last month's total, so summing both counted it twice.
  */
-function calculateForecast(
-  previousSummary: DashboardSummary,
-  recurringTransactions: Array<{
-    type: string;
-    amount: { toNumber: () => number } | number;
-    frequency?: string;
-  }>,
+async function calculateForecast(
+  householdId: string,
   currentMonth: string,
+  currentBalance: number,
+  cardById: Map<string, { type: string; closingDay: number | null; dueDay: number | null }>
+): Promise<DashboardForecast> {
+  // One wide purchase-date window covering every actual/projected row whose competence
+  // can fall in months +1..+6 (same lag window the current-month projected uses).
+  const range = {
+    gte: competenceQueryRange(addMonthsToMonth(currentMonth, 1)).gte,
+    lt: competenceQueryRange(addMonthsToMonth(currentMonth, 6)).lt,
+  };
+  const raw = await prisma.transaction.findMany({
+    where: { householdId, date: range },
+    select: summaryTransactionSelect,
+  });
+  const projected = await projectedInRange(householdId, range, raw);
+
+  const monthly = Array.from({ length: 6 }, (_, i) => {
+    const target = addMonthsToMonth(currentMonth, i + 1);
+    const actual = calculateSummary(
+      raw.filter((t) => inCompetenceMonth(t.date, target, t.accountId ? cardById.get(t.accountId) : null))
+    );
+    const proj = summarizeProjected(
+      projected.filter((t) => inCompetenceMonth(new Date(`${t.date}T00:00:00Z`), target, t.account))
+    );
+    return {
+      income: round2(actual.totalIncome + proj.income),
+      expense: round2(actual.totalExpense + proj.expense),
+    };
+  });
+
+  return buildForecast(currentMonth, monthly, currentBalance);
+}
+
+/**
+ * Shape the forecast response from per-month actual+projected totals (months +1..+6):
+ * the headline prediction is next month (+1); each next6Months entry accumulates the
+ * predicted balance starting from the current month's balance. Pure.
+ */
+export function buildForecast(
+  currentMonth: string,
+  monthly: Array<{ income: number; expense: number }>,
   currentBalance: number
 ): DashboardForecast {
-  // Base prediction on previous month
-  let predictedIncome = previousSummary.totalIncome;
-  let predictedExpense = previousSummary.totalExpense;
-
-  // Add recurring transactions (card ones too: their charges are expenses like any other)
-  for (const rt of recurringTransactions) {
-    const amount = typeof rt.amount === 'number' ? rt.amount : rt.amount.toNumber();
-    // For periodic transactions (e.g. BIWEEKLY salary), the per-occurrence amount
-    // needs to be multiplied by the number of occurrences that fall in a month
-    // so that the monthly forecast reflects the real impact (e.g. quinzenal 8,000 -> 16,000).
-    const monthlyMultiplier = getMonthlyMultiplier(rt.frequency);
-
-    if (rt.type === TransactionType.INCOME) {
-      predictedIncome += amount * monthlyMultiplier;
-    } else if (rt.type === TransactionType.EXPENSE) {
-      predictedExpense += Math.abs(amount) * monthlyMultiplier;
-    }
-  }
-
-  const predictedBalance = predictedIncome - predictedExpense;
-
-  // 6-month-forward projection: reuse the same monthly income/expense estimate
-  // computed above (previous month's actuals + active recurring transactions)
-  // and project it forward linearly for months +1 through +6. This is a simple,
-  // explainable model — no seasonality or growth assumptions — that accumulates
-  // the predicted balance starting from the current running balance.
-  const next6Months = buildNext6MonthsForecast(
-    currentMonth,
-    predictedIncome,
-    predictedExpense,
-    currentBalance
-  );
-
+  const next = monthly[0] ?? { income: 0, expense: 0 };
+  let runningBalance = currentBalance;
+  const next6Months: ForecastMonthItem[] = monthly.map((m, i) => {
+    runningBalance = round2(runningBalance + m.income - m.expense);
+    return {
+      month: addMonthsToMonth(currentMonth, i + 1),
+      predictedIncome: m.income,
+      predictedExpense: m.expense,
+      predictedBalance: runningBalance,
+    };
+  });
   return {
-    predictedIncome,
-    predictedExpense,
-    predictedBalance,
+    predictedIncome: next.income,
+    predictedExpense: next.expense,
+    predictedBalance: round2(next.income - next.expense),
     next6Months,
   };
-}
-
-/**
- * Project the monthly income/expense estimate forward for the next 6 months
- * (current month +1 through +6), accumulating the predicted balance starting
- * from the current running balance.
- */
-function buildNext6MonthsForecast(
-  currentMonth: string,
-  monthlyIncome: number,
-  monthlyExpense: number,
-  currentBalance: number
-): ForecastMonthItem[] {
-  const [year, monthNum] = currentMonth.split('-').map(Number);
-  const items: ForecastMonthItem[] = [];
-  let runningBalance = currentBalance;
-
-  for (let k = 1; k <= 6; k++) {
-    let targetYear = year;
-    let targetMonth = monthNum + k;
-
-    while (targetMonth > 12) {
-      targetMonth -= 12;
-      targetYear += 1;
-    }
-
-    runningBalance += monthlyIncome - monthlyExpense;
-
-    items.push({
-      month: `${targetYear}-${String(targetMonth).padStart(2, '0')}`,
-      predictedIncome: monthlyIncome,
-      predictedExpense: monthlyExpense,
-      predictedBalance: runningBalance,
-    });
-  }
-
-  return items;
-}
-
-/**
- * Return how many occurrences of a recurring transaction fall in a typical month
- * based on its frequency. Used to scale periodic amounts for monthly forecasts.
- *
- * Note: BIWEEKLY is labeled "Quinzenal" in pt-BR and other locales where it is
- * commonly used as "twice per month" (e.g. salaries paid on the 15th and 30th),
- * so we treat it as exactly 2 occurrences per month for forecasting purposes.
- * For other frequencies we use a yearly average (52/12, 26/12) so the projection
- * is statistically representative over a 12-month window.
- */
-function getMonthlyMultiplier(frequency?: string): number {
-  switch (frequency) {
-    case 'DAILY':
-      // ~30 days per month
-      return 30;
-    case 'WEEKLY':
-      // ~4.33 weeks per month
-      return 52 / 12;
-    case 'BIWEEKLY':
-      // Treated as twice per month to match user expectation of "quinzenal".
-      return 2;
-    case 'MONTHLY':
-      return 1;
-    case 'YEARLY':
-      return 1 / 12;
-    default:
-      return 1;
-  }
 }
 
 /**
