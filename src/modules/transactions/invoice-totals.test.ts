@@ -22,6 +22,15 @@ test('card credits lower the debt, purchases raise it, rows without category do 
     ]),
     70
   );
+  // Float noise from JS sums must not leak into card totals (fdbk arredondamento).
+  assert.equal(
+    netCardExpenses([
+      { type: 'EXPENSE', categoryName: 'FOOD', amount: 1936.89 },
+      { type: 'EXPENSE', categoryName: 'FOOD', amount: 0.1 },
+      { type: 'INCOME', categoryName: 'FOOD', amount: 0.1 },
+    ]),
+    1936.89
+  );
 });
 
 /** The same math, row by row (kept here as the oracle). */
