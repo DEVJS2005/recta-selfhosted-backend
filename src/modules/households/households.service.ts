@@ -160,6 +160,7 @@ export async function inviteMember(householdId: string, inviterId: string, input
   // when that email signs in verified (claimEmailInvites)
   const user = await prisma.user.findFirst({
     where: { email: sameEmail },
+    select: { id: true },
   });
 
   if (user) {
