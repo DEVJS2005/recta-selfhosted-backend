@@ -42,9 +42,16 @@ function createPrismaClient(): PrismaClient {
   const client = new PrismaClient({
     adapter,
     log: isDevelopment ? ['query', 'error', 'warn'] : ['error'],
+    // Internal idempotency check only: never serialize the payload fingerprint in API
+    // responses. Explicit internal selects can still read it for replay comparison.
+    omit: {
+      transaction: { clientPayloadFingerprint: true },
+    },
   });
 
-  return client;
+  // The omit-configured client is not assignable to the plain PrismaClient type used
+  // across the codebase; the runtime omit above is what keeps the field out of responses.
+  return client as unknown as PrismaClient;
 }
 
 // Prevent multiple instances in development (hot reloading)

@@ -291,7 +291,7 @@ export async function transactionRoutes(app: FastifyInstance) {
    * POST /transactions
    * Create a new transaction (EDITOR+)
    * If householdId is not provided, creates a personal household automatically
-   * Optional clientId (UUID) makes it idempotent: a retry returns the existing transaction with 200
+   * Optional clientId (UUID) makes it idempotent: a retry with the same payload returns the existing transaction with 200; the same clientId with a different payload is a 409
    */
   app.post('/', {
     schema: {
@@ -339,7 +339,10 @@ export async function transactionRoutes(app: FastifyInstance) {
     // Pass userId to allow using personal accounts in shared household
     const { result: transaction, replayed } = await withClientId({
       clientId: input.clientId,
-      find: (clientId) => transactionsService.findTransactionByClientId(householdId, clientId, 'transaction'),
+      find: (clientId) => transactionsService.findTransactionByClientId(
+        householdId, clientId, 'transaction',
+        transactionsService.transactionClientPayloadFingerprint(householdId, input)
+      ),
       create: () => transactionsService.createTransaction({ ...input, householdId }, user.id),
     });
 
@@ -353,7 +356,7 @@ export async function transactionRoutes(app: FastifyInstance) {
    * POST /transactions/batch
    * Create multiple transactions at once (EDITOR+)
    * If householdId is not provided, creates a personal household automatically
-   * Optional per-row clientId (UUID): rows already created by an earlier attempt are skipped;
+   * Optional per-row clientId (UUID): rows already created by an earlier attempt with the same payload are skipped; a reused clientId with a different payload is a 409;
    * responds 200 when nothing was left to create. data = { count: created, replayed: skipped }
    */
   app.post('/batch', {
@@ -710,7 +713,7 @@ export async function transactionRoutes(app: FastifyInstance) {
   /**
    * POST /transactions/credit-cards/:accountId/pay-invoice
    * Pay credit card invoice for a specific month
-   * Optional clientId (UUID) makes it idempotent: a retry returns the existing payment with 200
+   * Optional clientId (UUID) makes it idempotent: a retry with the same payload returns the existing payment with 200; the same clientId with a different payload is a 409
    */
   app.post<{ Params: { accountId: string } }>(
     '/credit-cards/:accountId/pay-invoice',
@@ -773,7 +776,10 @@ export async function transactionRoutes(app: FastifyInstance) {
         | NonNullable<Awaited<ReturnType<typeof transactionsService.findInvoicePaymentByClientId>>>
       >({
         clientId: body.clientId,
-        find: (clientId) => transactionsService.findInvoicePaymentByClientId(householdId, accountId, clientId),
+        find: (clientId) => transactionsService.findInvoicePaymentByClientId(
+          householdId, accountId, clientId,
+          transactionsService.invoicePaymentClientPayloadFingerprint(householdId, accountId, body)
+        ),
         create: () => transactionsService.payCreditCardInvoice({ ...body, accountId, householdId }),
       });
 
@@ -842,7 +848,7 @@ export async function transactionRoutes(app: FastifyInstance) {
    * POST /transactions/transfers
    * Create a transfer between accounts (EDITOR+)
    * If householdId is not provided, uses personal household automatically
-   * Optional clientId (UUID) makes it idempotent: a retry returns the existing transfer with 200
+   * Optional clientId (UUID) makes it idempotent: a retry with the same payload returns the existing transfer with 200; the same clientId with a different payload is a 409
    */
   app.post('/transfers', {
     schema: {
@@ -886,7 +892,10 @@ export async function transactionRoutes(app: FastifyInstance) {
 
     const { result: transaction, replayed } = await withClientId({
       clientId: input.clientId,
-      find: (clientId) => transactionsService.findTransactionByClientId(householdId, clientId, 'transfer'),
+      find: (clientId) => transactionsService.findTransactionByClientId(
+        householdId, clientId, 'transfer',
+        transactionsService.transferClientPayloadFingerprint(householdId, input)
+      ),
       create: () => transactionsService.createTransfer({ ...input, householdId }),
     });
 
@@ -904,7 +913,7 @@ export async function transactionRoutes(app: FastifyInstance) {
    * POST /transactions/allocations
    * Allocate balance to credit card limit (EDITOR+)
    * If householdId is not provided, uses personal household automatically
-   * Optional clientId (UUID) makes it idempotent: a retry returns the existing allocation with 200
+   * Optional clientId (UUID) makes it idempotent: a retry with the same payload returns the existing allocation with 200; the same clientId with a different payload is a 409
    */
   app.post('/allocations', {
     schema: {
@@ -948,7 +957,10 @@ export async function transactionRoutes(app: FastifyInstance) {
 
     const { result: transaction, replayed } = await withClientId({
       clientId: input.clientId,
-      find: (clientId) => transactionsService.findTransactionByClientId(householdId, clientId, 'allocation'),
+      find: (clientId) => transactionsService.findTransactionByClientId(
+        householdId, clientId, 'allocation',
+        transactionsService.allocationClientPayloadFingerprint(householdId, 'allocation', input)
+      ),
       create: () => transactionsService.createAllocation({ ...input, householdId }),
     });
 
@@ -962,7 +974,7 @@ export async function transactionRoutes(app: FastifyInstance) {
    * POST /transactions/deallocations
    * Deallocate balance from credit card limit (EDITOR+)
    * If householdId is not provided, uses personal household automatically
-   * Optional clientId (UUID) makes it idempotent: a retry returns the existing deallocation with 200
+   * Optional clientId (UUID) makes it idempotent: a retry with the same payload returns the existing deallocation with 200; the same clientId with a different payload is a 409
    */
   app.post('/deallocations', {
     schema: {
@@ -1006,7 +1018,10 @@ export async function transactionRoutes(app: FastifyInstance) {
 
     const { result: transaction, replayed } = await withClientId({
       clientId: input.clientId,
-      find: (clientId) => transactionsService.findTransactionByClientId(householdId, clientId, 'deallocation'),
+      find: (clientId) => transactionsService.findTransactionByClientId(
+        householdId, clientId, 'deallocation',
+        transactionsService.allocationClientPayloadFingerprint(householdId, 'deallocation', input)
+      ),
       create: () => transactionsService.createDeallocation({ ...input, householdId }),
     });
 

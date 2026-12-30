@@ -19,7 +19,7 @@ import {
 import { executeRecurringTransaction } from '../recurring-transactions/recurring-transactions.service.js';
 import { projectedInRange } from '../recurring-transactions/projected-occurrences.js';
 import { cardCompetenceDate } from '../../shared/utils/card-competence.js';
-import { isUniqueViolation } from './idempotency.js';
+import { clientPayloadFingerprint, clientPayloadMatches, fingerprintDate, isUniqueViolation } from './idempotency.js';
 import { transactionsForAccount } from './account-filter.js';
 import { clientAttachmentUrl, invoicePaymentCardId, isInvoicePayment, notInvoicePayment, notInvoicePaymentSql } from './invoice-payment.js';
 import { computeInvoiceBreakdown } from './invoice-totals.js';
@@ -68,6 +68,109 @@ function queueBudgetThresholdCheck(
 export function defaultPaid(paid: boolean | undefined, accountType: string | undefined): boolean {
   if (paid !== undefined) return paid;
   return accountType !== AccountType.CREDIT;
+}
+
+// ---------------------------------------------------------------------------
+// clientId payload fingerprints
+//
+// A replay must carry the same payload as the request that first used the key.
+// Builders normalize only representation differences that do not change the
+// request: UUID case, money to cents, dates to the local calendar day, schema
+// defaults (paid/isSplit) and split order. Everything else is compared as sent,
+// so e.g. omitting `type` and later sending it explicitly is a different payload.
+// ---------------------------------------------------------------------------
+
+const uuidOrNull = (value: string | null | undefined) => value?.toLowerCase() ?? null;
+const textOrNull = (value: string | null | undefined) => value ?? null;
+
+/** Fingerprint for POST /transactions and for one POST /transactions/batch row. */
+export function transactionClientPayloadFingerprint(
+  householdId: string,
+  input: CreateTransactionInput | BatchCreateTransactionsInput['transactions'][number]
+): string {
+  const splits = 'splits' in input && input.splits
+    ? input.splits
+        .map((split) => ({
+          userId: uuidOrNull(split.userId),
+          amount: roundMoney(split.amount),
+          accountId: uuidOrNull(split.accountId),
+        }))
+        .sort((a, b) => `${a.userId}:${a.accountId}:${a.amount}`.localeCompare(`${b.userId}:${b.accountId}:${b.amount}`))
+    : null;
+  return clientPayloadFingerprint('transaction', householdId, {
+    type: 'type' in input ? textOrNull(input.type) : null,
+    accountId: uuidOrNull(input.accountId),
+    categoryName: textOrNull(input.categoryName),
+    amount: roundMoney(input.amount),
+    description: textOrNull(input.description),
+    date: fingerprintDate(input.date),
+    notes: textOrNull(input.notes),
+    paid: input.paid ?? true,
+    fromAccountId: 'fromAccountId' in input ? uuidOrNull(input.fromAccountId) : null,
+    toAccountId: 'toAccountId' in input ? uuidOrNull(input.toAccountId) : null,
+    relatedEntityId: 'relatedEntityId' in input ? uuidOrNull(input.relatedEntityId) : null,
+    recurringTransactionId: uuidOrNull(input.recurringTransactionId),
+    installmentId: textOrNull(input.installmentId),
+    installmentNumber: input.installmentNumber ?? null,
+    totalInstallments: input.totalInstallments ?? null,
+    // The invoice_pay: marker is server-owned and filtered out on create, so it is
+    // not part of the client's payload either.
+    attachmentUrl: clientAttachmentUrl('attachmentUrl' in input ? input.attachmentUrl : undefined) ?? null,
+    isSplit: 'isSplit' in input ? input.isSplit ?? false : false,
+    splits,
+  });
+}
+
+export function transferClientPayloadFingerprint(
+  householdId: string,
+  input: { fromAccountId: string; toAccountId: string; amount: number; description?: string; date: Date; notes?: string }
+): string {
+  return clientPayloadFingerprint('transfer', householdId, {
+    fromAccountId: uuidOrNull(input.fromAccountId),
+    toAccountId: uuidOrNull(input.toAccountId),
+    amount: roundMoney(input.amount),
+    description: textOrNull(input.description),
+    date: fingerprintDate(input.date),
+    notes: textOrNull(input.notes),
+  });
+}
+
+export function allocationClientPayloadFingerprint(
+  householdId: string,
+  kind: 'allocation' | 'deallocation',
+  input: { accountId: string; creditCardId: string; amount: number; description?: string; date: Date; notes?: string }
+): string {
+  return clientPayloadFingerprint(kind, householdId, {
+    accountId: uuidOrNull(input.accountId),
+    creditCardId: uuidOrNull(input.creditCardId),
+    amount: roundMoney(input.amount),
+    description: textOrNull(input.description),
+    date: fingerprintDate(input.date),
+    notes: textOrNull(input.notes),
+  });
+}
+
+export function invoicePaymentClientPayloadFingerprint(
+  householdId: string,
+  creditCardId: string,
+  input: PayInvoiceInput
+): string {
+  return clientPayloadFingerprint('invoice-payment', householdId, {
+    creditCardId: uuidOrNull(creditCardId),
+    sourceAccountId: uuidOrNull(input.sourceAccountId),
+    // Omitted amount means "pay the remaining invoice total", a different request
+    // from naming that same amount explicitly, so null stays distinct.
+    amount: input.amount === undefined ? null : roundMoney(input.amount),
+    month: input.month,
+    description: textOrNull(input.description),
+  });
+}
+
+/** 409 when a clientId is replayed with a payload other than the one that created it. */
+function assertClientPayloadMatches(stored: string | null | undefined, expected: string | undefined): void {
+  if (expected !== undefined && !clientPayloadMatches(stored, expected)) {
+    throw new ConflictError('clientId was already used with a different payload');
+  }
 }
 
 export async function createTransaction(input: CreateTransactionInput, userId?: string) {
@@ -217,7 +320,10 @@ export async function createTransaction(input: CreateTransactionInput, userId?: 
         ...(input.installmentNumber && { installmentNumber: input.installmentNumber }),
         ...(input.totalInstallments && { totalInstallments: input.totalInstallments }),
         ...(clientAttachmentUrl(input.attachmentUrl) && { attachmentUrl: clientAttachmentUrl(input.attachmentUrl) }),
-        ...(input.clientId && { clientId: input.clientId }),
+        ...(input.clientId && {
+          clientId: input.clientId,
+          clientPayloadFingerprint: transactionClientPayloadFingerprint(householdId, input),
+        }),
       },
       include: {
         account: {
@@ -514,15 +620,21 @@ function matchesClientIdKind(
  * Find a transaction previously created with this idempotency key, in the same shape as
  * getTransaction. Scoped to the household, so callers must authorize the household first.
  */
-export async function findTransactionByClientId(householdId: string, clientId: string, kind: ClientIdKind) {
+export async function findTransactionByClientId(
+  householdId: string,
+  clientId: string,
+  kind: ClientIdKind,
+  expectedFingerprint?: string
+) {
   const row = await prisma.transaction.findUnique({
     where: { householdId_clientId: { householdId, clientId } },
-    select: { id: true, type: true, amount: true, attachmentUrl: true },
+    select: { id: true, type: true, amount: true, attachmentUrl: true, clientPayloadFingerprint: true },
   });
   if (!row) return null;
   if (!matchesClientIdKind(row, kind)) {
     throw new ConflictError('clientId was already used for a different kind of transaction');
   }
+  assertClientPayloadMatches(row.clientPayloadFingerprint, expectedFingerprint);
   return getTransaction(row.id);
 }
 
@@ -531,14 +643,23 @@ export async function findTransactionByClientId(householdId: string, clientId: s
  * response shape. The invoice snapshot fields describe the moment of the original payment and
  * are not recomputed, so they are null on a replay.
  */
-export async function findInvoicePaymentByClientId(householdId: string, creditCardId: string, clientId: string) {
-  const paymentTransaction = await prisma.transaction.findUnique({
+export async function findInvoicePaymentByClientId(
+  householdId: string,
+  creditCardId: string,
+  clientId: string,
+  expectedFingerprint?: string
+) {
+  const row = await prisma.transaction.findUnique({
     where: { householdId_clientId: { householdId, clientId } },
+    // Override the global omit for the internal comparison; stripped before returning.
+    omit: { clientPayloadFingerprint: false },
   });
-  if (!paymentTransaction) return null;
-  if (!paymentTransaction.attachmentUrl?.startsWith(`${INVOICE_PAYMENT_PREFIX}${creditCardId}:`)) {
+  if (!row) return null;
+  if (!row.attachmentUrl?.startsWith(`${INVOICE_PAYMENT_PREFIX}${creditCardId}:`)) {
     throw new ConflictError('clientId was already used for a different kind of transaction');
   }
+  assertClientPayloadMatches(row.clientPayloadFingerprint, expectedFingerprint);
+  const { clientPayloadFingerprint: _fingerprint, ...paymentTransaction } = row;
   const [creditCardAccount, sourceAccount] = await Promise.all([
     prisma.account.findFirst({ where: { id: creditCardId, householdId } }),
     paymentTransaction.accountId
@@ -1224,11 +1345,27 @@ export async function batchCreateTransactions(input: BatchCreateTransactionsInpu
     const existing = clientIds.length
       ? await prisma.transaction.findMany({
           where: { householdId, clientId: { in: clientIds } },
-          select: { clientId: true, type: true },
+          select: { clientId: true, type: true, attachmentUrl: true, clientPayloadFingerprint: true },
         })
       : [];
-    if (existing.some((t) => t.type !== TransactionType.INCOME && t.type !== TransactionType.EXPENSE)) {
+    if (existing.some((t) =>
+      (t.type !== TransactionType.INCOME && t.type !== TransactionType.EXPENSE)
+      || isInvoicePayment(t.attachmentUrl)
+    )) {
       throw new ConflictError('clientId was already used for a different kind of transaction');
+    }
+    // A row replayed with a different payload rejects the whole batch before anything
+    // new is created, instead of silently skipping it as if it had been imported.
+    const existingByClientId = new Map(existing.map((t) => [t.clientId, t]));
+    for (const row of requested) {
+      if (!row.clientId) continue;
+      const found = existingByClientId.get(row.clientId);
+      if (found) {
+        assertClientPayloadMatches(
+          found.clientPayloadFingerprint,
+          transactionClientPayloadFingerprint(householdId, row)
+        );
+      }
     }
     const existingIds = new Set(existing.map((t) => t.clientId));
     const pending = requested.filter((t) => !t.clientId || !existingIds.has(t.clientId));
@@ -1247,6 +1384,14 @@ export async function batchCreateTransactions(input: BatchCreateTransactionsInpu
 }
 
 async function createBatchRows(householdId: string, transactionsData: BatchCreateTransactionsInput['transactions']) {
+  // Fingerprints are of the payload as sent, before installment dates are aligned below:
+  // a retry sends the original dates again and must compare equal.
+  const fingerprintByClientId = new Map(
+    transactionsData.flatMap((t) => t.clientId
+      ? [[t.clientId, transactionClientPayloadFingerprint(householdId, t)] as const]
+      : [])
+  );
+
   // Verify all accounts
   const accountIds = [...new Set(transactionsData.map((t: { accountId: string }) => t.accountId))];
 
@@ -1334,7 +1479,10 @@ async function createBatchRows(householdId: string, transactionsData: BatchCreat
           ...(t.installmentId && { installmentId: t.installmentId }),
           ...(t.installmentNumber && { installmentNumber: t.installmentNumber }),
           ...(t.totalInstallments && { totalInstallments: t.totalInstallments }),
-          ...(t.clientId && { clientId: t.clientId }),
+          ...(t.clientId && {
+            clientId: t.clientId,
+            clientPayloadFingerprint: fingerprintByClientId.get(t.clientId),
+          }),
         };
       }),
     });
@@ -1990,7 +2138,10 @@ export async function payCreditCardInvoice(input: PayInvoiceInput) {
         date: new Date(),
         paid: true,
         attachmentUrl: technicalIdentifier,
-        ...(clientId && { clientId }),
+        ...(clientId && {
+          clientId,
+          clientPayloadFingerprint: invoicePaymentClientPayloadFingerprint(householdId, accountId, input),
+        }),
       },
     });
 
@@ -2270,7 +2421,10 @@ export async function createTransfer(input: {
         date,
         notes: notes || `Transfer from ${fromAccount.name} to ${toAccount.name}`,
         paid: true, // Transfers are always considered "paid"
-        ...(clientId && { clientId }),
+        ...(clientId && {
+          clientId,
+          clientPayloadFingerprint: transferClientPayloadFingerprint(householdId, input),
+        }),
       },
       include: {
         fromAccount: {
@@ -2358,7 +2512,10 @@ export async function createAllocation(input: {
         date,
         notes: notes || `Allocation from ${account.name} to ${creditCard.name} limit`,
         paid: true, // Allocations are always considered "paid"
-        ...(clientId && { clientId }),
+        ...(clientId && {
+          clientId,
+          clientPayloadFingerprint: allocationClientPayloadFingerprint(householdId, 'allocation', input),
+        }),
       },
       include: {
         account: {
@@ -2438,7 +2595,10 @@ export async function createDeallocation(input: {
         date,
         notes: notes || `Deallocation from ${creditCard.name} limit back to ${account.name}`,
         paid: true, // Deallocations are always considered "paid"
-        ...(clientId && { clientId }),
+        ...(clientId && {
+          clientId,
+          clientPayloadFingerprint: allocationClientPayloadFingerprint(householdId, 'deallocation', input),
+        }),
       },
       include: {
         account: {
