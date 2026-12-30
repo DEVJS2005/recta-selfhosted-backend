@@ -23,7 +23,7 @@ import type {
   DashboardDailyCashFlow,
 } from './dashboard.schema.js';
 import { isInvoicePayment, notInvoicePaymentSql } from '../transactions/invoice-payment.js';
-import { projectedInRange, summarizeProjected } from '../recurring-transactions/projected-occurrences.js';
+import { normDescription, projectedInRange, summarizeProjected } from '../recurring-transactions/projected-occurrences.js';
 import { cardCompetenceDate, competenceQueryRange, inCompetenceMonth } from '../../shared/utils/card-competence.js';
 
 /**
@@ -67,6 +67,7 @@ export async function getDashboardOverview(query: DashboardOverviewQuery): Promi
     budgets,
     last12MonthsData,
     heatmap,
+    recurringRules,
   ] = await Promise.all([
     // Current month transactions
     prisma.transaction.findMany({
@@ -96,6 +97,12 @@ export async function getDashboardOverview(query: DashboardOverviewQuery): Promi
     getMonthlyAggregates(householdId, 12, month),
     // Heatmap (daily spending)
     Promise.resolve(null),
+    // Active rules, so a recurring bill launched by hand (no recurringTransactionId)
+    // still classifies as fixed in fixedVsVariable.
+    prisma.recurringTransaction.findMany({
+      where: { householdId, isActive: true },
+      select: { id: true, accountId: true, categoryName: true, description: true, amount: true, frequency: true },
+    }),
   ]);
   const last6MonthsData = last12MonthsData.slice(-6);
   const cardById = new Map(accounts.map((a) => [a.id, a]));
@@ -126,11 +133,13 @@ export async function getDashboardOverview(query: DashboardOverviewQuery): Promi
   const balanceEvolution = formatBalanceEvolution(last12MonthsData);
 
   // Fixed vs Variable, on the headline basis (actual + projected): a projected
-  // recurring expense is fixed even before the daily job materializes it, and the
+  // recurring expense is fixed even before the daily job materializes it, a manual
+  // launch of a recurring bill is fixed even without the rule link, and the
   // projected list is already deduplicated against the actuals, so nothing counts twice.
   const fixedVsVariable = calculateFixedVsVariable(
     currentMonthTransactions,
-    projectedTransactions
+    projectedTransactions,
+    recurringRules.map((r) => ({ ...r, amount: r.amount.toNumber() }))
   );
 
   // Daily cash flow on that same basis (see buildDailyCashFlow).
@@ -413,14 +422,57 @@ function formatMonthLabel(month: string): string {
   return date.toLocaleString('pt-BR', { month: 'short' }).replace('.', '');
 }
 
+export interface FixedRule {
+  id: string;
+  accountId: string;
+  categoryName: string;
+  description: string | null;
+  amount: number;
+  frequency: string;
+}
+
+/** Occurrences of a rule that can land in one competence month. */
+const RULE_OCCURRENCES_PER_MONTH: Record<string, number> = {
+  DAILY: 31,
+  WEEKLY: 5,
+  BIWEEKLY: 3,
+  MONTHLY: 1,
+  YEARLY: 1,
+};
+
+/**
+ * Whether an unlinked actual expense is a manual launch of `rule`: same account,
+ * category and description, amount close to the rule's. A recurring bill launched
+ * ahead of time by hand (the January launch) carries no recurringTransactionId, and
+ * its projected twin is deduplicated away, so the link alone read the whole month
+ * as variable (fixed 0). The amount tolerance mirrors insights' reality matching —
+ * bills drift — while the exact description keeps a same-category purchase out.
+ */
+function matchesRule(
+  t: { accountId?: string | null; categoryName?: string | null; description?: string | null },
+  amount: number,
+  rule: FixedRule
+): boolean {
+  const description = normDescription(rule.description);
+  return (
+    description !== '' &&
+    normDescription(t.description) === description &&
+    t.accountId === rule.accountId &&
+    t.categoryName === rule.categoryName &&
+    Math.abs(amount - Math.abs(rule.amount)) <= Math.max(2, Math.abs(rule.amount) * 0.35)
+  );
+}
+
 /**
  * Fixed vs variable expenses, on the headline basis (actual + projected, competence
  * month): fixed is every recurring expense of the month — already materialized
- * (linked to its rule, paid or pending) plus the projected occurrences the daily job
- * has not created yet, which arrive deduplicated against the actuals — and variable
- * is the remaining actual expense. fixed + variable is therefore
- * `projected.totalExpense`, not a mix of purchase-date actuals with projections.
- * Card purchases count in their invoice due month; the invoice payment never counts.
+ * (linked to its rule, or launched by hand matching an active rule, paid or
+ * pending) plus the projected occurrences the daily job has not created yet, which
+ * arrive deduplicated against the actuals — and variable is the remaining actual
+ * expense. fixed + variable is therefore `projected.totalExpense`, not a mix of
+ * purchase-date actuals with projections. A rule claims at most its occurrences
+ * per month, so a second identical purchase stays variable. Card purchases count
+ * in their invoice due month; the invoice payment never counts.
  */
 export function calculateFixedVsVariable(
   transactions: Array<{
@@ -428,11 +480,24 @@ export function calculateFixedVsVariable(
     amount: { toNumber: () => number } | number;
     attachmentUrl: string | null;
     recurringTransactionId: string | null;
+    accountId?: string | null;
+    categoryName?: string | null;
+    description?: string | null;
   }>,
-  projected: Array<{ type: string; amount: number }>
+  projected: Array<{ type: string; amount: number }>,
+  rules: FixedRule[] = []
 ): FixedVsVariable {
   let fixed = 0;
   let variable = 0;
+  const ruleCapacity = new Map(
+    rules.map((r) => [r.id, RULE_OCCURRENCES_PER_MONTH[r.frequency] ?? 1])
+  );
+  const claimRule = (rule: FixedRule) => {
+    const left = ruleCapacity.get(rule.id) ?? 0;
+    if (left <= 0) return false;
+    ruleCapacity.set(rule.id, left - 1);
+    return true;
+  };
 
   for (const t of transactions) {
     if (t.type !== TransactionType.EXPENSE || !isReportable(t)) continue;
@@ -440,6 +505,10 @@ export function calculateFixedVsVariable(
     const amount = Math.abs(typeof t.amount === 'number' ? t.amount : t.amount.toNumber());
 
     if (t.recurringTransactionId) {
+      fixed += amount;
+      const rule = rules.find((r) => r.id === t.recurringTransactionId);
+      if (rule) claimRule(rule);
+    } else if (rules.some((r) => matchesRule(t, amount, r) && claimRule(r))) {
       fixed += amount;
     } else {
       variable += amount;

@@ -144,3 +144,55 @@ test('forecast is next month actual+projected by competence, deduplicated (no pr
     await f.cleanup();
   }
 });
+
+test('manual launches of recurrences: salary not duplicated, bills fixed (January divergence)', dbTest, async () => {
+  const prisma = await testPrisma();
+  const f = await createFixtureHousehold('dashboard-manual-recurring');
+  const now = new Date();
+  const monthAt = (offset: number) => {
+    const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + offset, 1));
+    return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+  };
+  const dayAt = (offset: number, day: number) =>
+    new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + offset, day));
+  const viewed = monthAt(2);
+  try {
+    const householdId = f.household.id;
+    const checking = await prisma.account.create({
+      data: { householdId, name: 'Checking', type: 'CHECKING', balance: 0, totalBalance: 0, availableBalance: 0 },
+    });
+    // Rules projected for the 1st/10th/15th of the viewed month...
+    await prisma.recurringTransaction.createMany({
+      data: [
+        { householdId, accountId: checking.id, categoryName: 'SALARY', amount: 2483.2, description: 'Salário', frequency: 'MONTHLY', startDate: dayAt(1, 1), nextRunAt: dayAt(2, 1) },
+        { householdId, accountId: checking.id, categoryName: 'EDUCATION', amount: 178.01, description: 'Faculdade', frequency: 'MONTHLY', startDate: dayAt(1, 15), nextRunAt: dayAt(2, 15) },
+        { householdId, accountId: checking.id, categoryName: 'HOUSING', amount: 694.57, description: 'Recorrentes', frequency: 'MONTHLY', startDate: dayAt(1, 10), nextRunAt: dayAt(2, 10) },
+      ],
+    });
+    // ...but the month was launched by hand ahead of time, without the rule link:
+    // salary on the 27th for a slightly different amount, bills on their days.
+    await prisma.transaction.createMany({
+      data: [
+        { householdId, accountId: checking.id, type: 'INCOME', categoryName: 'SALARY', amount: 2481.32, date: dayAt(2, 27), description: 'Salário', paid: false },
+        { householdId, accountId: checking.id, type: 'INCOME', categoryName: 'OTHER_INCOME', amount: 831, date: dayAt(2, 5), description: 'Outros', paid: false },
+        { householdId, accountId: checking.id, type: 'EXPENSE', categoryName: 'EDUCATION', amount: 178.01, date: dayAt(2, 15), description: 'Faculdade', paid: false },
+        { householdId, accountId: checking.id, type: 'EXPENSE', categoryName: 'HOUSING', amount: 694.57, date: dayAt(2, 10), description: 'Recorrentes', paid: false },
+        { householdId, accountId: checking.id, type: 'EXPENSE', categoryName: 'OTHER_EXPENSES', amount: 763.86, date: dayAt(2, 7), description: 'Compras', paid: false },
+      ],
+    });
+
+    const overview = await getDashboardOverview({ householdId, month: viewed } as never);
+    assert.equal(overview.projected.income, 0, 'manual salary materializes the projected one');
+    assert.equal(overview.projected.expense, 0, 'manual bills materialize the projected ones');
+    assert.equal(overview.projected.totalIncome, 3312.32);
+    assert.equal(overview.projected.totalExpense, 1636.44);
+    assert.equal(overview.dailyCashFlow.totalIncome, 3312.32, 'salary once, on the 27th');
+    assert.equal(overview.dailyCashFlow.data.find((d) => d.day === 1)?.income, 0);
+    assert.equal(overview.dailyCashFlow.data.find((d) => d.day === 27)?.income, 2481.32);
+    assert.equal(overview.dailyCashFlow.totalExpense, 1636.44);
+    assert.equal(overview.fixedVsVariable.fixed, 872.58, 'manual recurring bills are fixed');
+    assert.equal(overview.fixedVsVariable.variable, 763.86);
+  } finally {
+    await f.cleanup();
+  }
+});

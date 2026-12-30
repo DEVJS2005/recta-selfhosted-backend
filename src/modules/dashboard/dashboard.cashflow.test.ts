@@ -78,6 +78,44 @@ test('fixed vs variable reconciles with projected.totalExpense, no purchase-date
   assert.equal(materialized.variable, 0);
 });
 
+test('fixed vs variable: recurring bills launched by hand are fixed without the rule link', () => {
+  // January 2027 as deployed: the whole month was launched ahead of time, so the
+  // recurring bills sit as actuals with recurringTransactionId null and their
+  // projected twins are deduplicated away — fixed read 0, variable 1636.44.
+  const actual = [
+    { type: 'EXPENSE', amount: 503.86, attachmentUrl: null, recurringTransactionId: null, accountId: 'inter', categoryName: 'OTHER_EXPENSES', description: 'Compras Inter' },
+    { type: 'EXPENSE', amount: 260, attachmentUrl: null, recurringTransactionId: null, accountId: 'nubank', categoryName: 'OTHER_EXPENSES', description: 'Compras Nubank' },
+    { type: 'EXPENSE', amount: 178.01, attachmentUrl: null, recurringTransactionId: null, accountId: 'inter', categoryName: 'EDUCATION', description: 'Faculdade' },
+    { type: 'EXPENSE', amount: 694.57, attachmentUrl: null, recurringTransactionId: null, accountId: 'checking', categoryName: 'HOUSING', description: 'Recorrentes' },
+    { type: 'INCOME', amount: 2481.32, attachmentUrl: null, recurringTransactionId: null, accountId: 'checking', categoryName: 'SALARY', description: 'Salário' },
+  ];
+  const rules = [
+    { id: 'r-faculdade', accountId: 'inter', categoryName: 'EDUCATION', description: 'Faculdade', amount: 178.01, frequency: 'MONTHLY' },
+    { id: 'r-recorrentes', accountId: 'checking', categoryName: 'HOUSING', description: 'Recorrentes', amount: 694.57, frequency: 'MONTHLY' },
+    { id: 'r-salario', accountId: 'checking', categoryName: 'SALARY', description: 'Salário', amount: 2483.2, frequency: 'MONTHLY' },
+  ];
+  const result = calculateFixedVsVariable(actual, [], rules);
+  assert.equal(result.fixed, 872.58);
+  assert.equal(result.variable, 763.86);
+
+  // One occurrence per monthly rule: a second identical launch stays variable, and
+  // a same-category purchase with another description never claims the rule.
+  const second = calculateFixedVsVariable(
+    [...actual, { type: 'EXPENSE', amount: 178.01, attachmentUrl: null, recurringTransactionId: null, accountId: 'inter', categoryName: 'EDUCATION', description: 'Faculdade' }],
+    [],
+    rules
+  );
+  assert.equal(second.fixed, 872.58);
+  assert.equal(second.variable, 941.87);
+  const otherDescription = calculateFixedVsVariable(
+    [{ type: 'EXPENSE', amount: 178.01, attachmentUrl: null, recurringTransactionId: null, accountId: 'inter', categoryName: 'EDUCATION', description: 'Livros' }],
+    [],
+    rules
+  );
+  assert.equal(otherDescription.fixed, 0);
+  assert.equal(otherDescription.variable, 178.01);
+});
+
 test('overview response schema keeps dailyCashFlow and competenceDate through the serializer', async () => {
   // Same trap as `projected`: fast-json-stringify strips undeclared fields, so a
   // field the service returns but the route schema omits never reaches the client.
