@@ -10,7 +10,7 @@ after(async () => {
   await (await testPrisma()).$disconnect();
 });
 
-test('card purchases count on their own date and category; the invoice payment never counts (fdbk #170)', dbTest, async () => {
+test('card purchases count in invoice due month; the invoice payment never counts (fdbk #170)', dbTest, async () => {
   const prisma = await testPrisma();
   const f = await createFixtureHousehold('dashboard-card');
   try {
@@ -25,7 +25,7 @@ test('card purchases count on their own date and category; the invoice payment n
     await prisma.transaction.createMany({
       data: [
         { householdId, accountId: checking.id, type: 'INCOME', categoryName: 'SALARY', amount: 1000, date: day(1) },
-        { householdId, accountId: card.id, type: 'EXPENSE', categoryName: 'RESTAURANT', amount: 100, date: day(5) },
+        { householdId, accountId: card.id, type: 'EXPENSE', categoryName: 'RESTAURANT', amount: 100, date: new Date(Date.UTC(2026, 8, 5)) },
         // The invoice payment of that purchase, from checking.
         {
           householdId, accountId: checking.id, type: 'EXPENSE', categoryName: 'OTHER_EXPENSES', amount: 100, date: day(10),
@@ -38,7 +38,7 @@ test('card purchases count on their own date and category; the invoice payment n
     assert.equal(overview.summary.totalIncome, 1000);
     assert.equal(overview.summary.totalExpense, 100, 'the purchase, once');
     assert.deepEqual(overview.categoryBreakdown.map((c) => [c.name, c.expense]), [['RESTAURANT', 100], ['SALARY', 0]]);
-    assert.equal(overview.heatmap.data.find((d) => d.day === 5)?.amount, 100, 'spent on the purchase day');
+    assert.equal(overview.heatmap.data.find((d) => d.day === 10)?.amount, 100, 'spent on invoice due day');
     assert.equal(overview.heatmap.data.find((d) => d.day === 10)?.amount, 0, 'not on the payment day');
     assert.equal(overview.fixedVsVariable.variable, 100);
     assert.equal(overview.monthlyComparison.at(-1)?.expense, 100);

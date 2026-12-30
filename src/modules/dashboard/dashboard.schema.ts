@@ -81,8 +81,14 @@ export interface DashboardHeatmapDay {
   amount: number;
 }
 
+export interface DashboardProjected {
+  income: number; expense: number; balance: number; count: number;
+  totalIncome: number; totalExpense: number; totalBalance: number;
+  transactions: Array<{ id: string; projected: true; recurringTransactionId: string; date: string; type: string; amount: number; categoryName: string; description: string | null; accountId: string }>;
+}
 export interface DashboardOverviewResponse {
   summary: DashboardSummary;
+  projected: DashboardProjected;
   trend: DashboardTrend;
   forecast: DashboardForecast;
   categoryBreakdown: CategoryBreakdown[];

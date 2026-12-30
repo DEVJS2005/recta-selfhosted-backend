@@ -103,7 +103,7 @@ export async function getRecurringProjections(
 ) {
   const rules = await prisma.recurringTransaction.findMany({
     where: { householdId: query.householdId, isActive: true },
-    include: { account: { select: { id: true, name: true, type: true } } },
+    include: { account: { select: { id: true, name: true, type: true, closingDay: true, dueDay: true } } },
   });
   if (rules.length === 0) return [];
 
