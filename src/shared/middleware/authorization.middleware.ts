@@ -5,6 +5,7 @@ import { ForbiddenError, NotFoundError, InsufficientRoleError, EmailNotVerifiedE
 import { getAuthUser } from './auth.middleware.js';
 import * as householdsService from '../../modules/households/households.service.js';
 import { forgetUserRef, getCachedUserRef, rememberUserRef, type CachedUserRef } from '../services/user-ref-cache.js';
+import { SAFE_USER_SELECT } from '../auth/safe-user-select.js';
 
 /**
  * Household membership context
@@ -49,8 +50,11 @@ export async function getUserByFirebaseUid(firebaseUid: string, email: string, e
   const trimmedEmail = email.trim();
 
   // First, try to find user by firebaseUid
+  // Safe select only: this row is serialized by GET /users/me (also reachable
+  // with a read-only MCP token), so it must never carry passwordHash/telemetry.
   let user = await prisma.user.findUnique({
     where: { firebaseUid },
+    select: SAFE_USER_SELECT,
   });
 
   if (user) {
@@ -62,6 +66,7 @@ export async function getUserByFirebaseUid(firebaseUid: string, email: string, e
   // This can happen if Firebase UID changed or there's data inconsistency
   const existingUserByEmail = await prisma.user.findUnique({
     where: { email: trimmedEmail },
+    select: { id: true },
   });
 
   if (existingUserByEmail) {
@@ -74,6 +79,7 @@ export async function getUserByFirebaseUid(firebaseUid: string, email: string, e
     user = await prisma.user.update({
       where: { id: existingUserByEmail.id },
       data: { firebaseUid },
+      select: SAFE_USER_SELECT,
     });
     // The previous uid no longer maps to this row.
     forgetUserRef(user.id);
@@ -89,12 +95,13 @@ export async function getUserByFirebaseUid(firebaseUid: string, email: string, e
         firebaseUid,
         email: trimmedEmail,
       },
+      select: SAFE_USER_SELECT,
     });
   } catch (error) {
     const raced =
       typeof error === 'object' && error !== null && (error as { code?: string }).code === 'P2002';
     if (!raced) throw error;
-    const winner = await prisma.user.findUnique({ where: { firebaseUid } });
+    const winner = await prisma.user.findUnique({ where: { firebaseUid }, select: SAFE_USER_SELECT });
     if (!winner) throw error;
     user = winner;
   }

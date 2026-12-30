@@ -6,6 +6,7 @@ import { referralCodeFor } from './referral-code.js';
 import { ownerSuccessor } from './household-succession.js';
 import { forgetUserRef } from '../../shared/services/user-ref-cache.js';
 import { invalidateMcpGrantCache } from '../../shared/auth/mcp-token.js';
+import { SAFE_USER_SELECT } from '../../shared/auth/safe-user-select.js';
 
 /**
  * Get user by Firebase UID
@@ -13,27 +14,7 @@ import { invalidateMcpGrantCache } from '../../shared/auth/mcp-token.js';
 export async function getUserByFirebaseUid(firebaseUid: string) {
   const user = await prisma.user.findUnique({
     where: { firebaseUid },
-    select: {
-      id: true,
-      firebaseUid: true,
-      email: true,
-      displayName: true,
-      avatarUrl: true,
-      isPremium: true,
-      onboardingCompleted: true,
-      onboardingRestartedAt: true,
-      theme: true,
-      baseCurrency: true,
-      locale: true,
-      country: true,
-      referralCode: true,
-      dashboardPreferences: true,
-      lastRecurringProcessedMonth: true,
-      lastRecurringProcessedAt: true,
-      preferencesUpdatedAt: true,
-      createdAt: true,
-      updatedAt: true,
-    },
+    select: SAFE_USER_SELECT,
   });
 
   if (!user) {
@@ -49,27 +30,7 @@ export async function getUserByFirebaseUid(firebaseUid: string) {
 export async function getUserById(userId: string) {
   const user = await prisma.user.findUnique({
     where: { id: userId },
-    select: {
-      id: true,
-      firebaseUid: true,
-      email: true,
-      displayName: true,
-      avatarUrl: true,
-      isPremium: true,
-      onboardingCompleted: true,
-      onboardingRestartedAt: true,
-      theme: true,
-      baseCurrency: true,
-      locale: true,
-      country: true,
-      referralCode: true,
-      dashboardPreferences: true,
-      lastRecurringProcessedMonth: true,
-      lastRecurringProcessedAt: true,
-      preferencesUpdatedAt: true,
-      createdAt: true,
-      updatedAt: true,
-    },
+    select: SAFE_USER_SELECT,
   });
 
   if (!user) {
@@ -115,27 +76,7 @@ export async function updateUserPreferences(
   const user = await prisma.user.update({
     where: { id: userId },
     data: updateData,
-    select: {
-      id: true,
-      firebaseUid: true,
-      email: true,
-      displayName: true,
-      avatarUrl: true,
-      isPremium: true,
-      onboardingCompleted: true,
-      onboardingRestartedAt: true,
-      theme: true,
-      baseCurrency: true,
-      locale: true,
-      country: true,
-      referralCode: true,
-      dashboardPreferences: true,
-      lastRecurringProcessedMonth: true,
-      lastRecurringProcessedAt: true,
-      preferencesUpdatedAt: true,
-      createdAt: true,
-      updatedAt: true,
-    },
+    select: SAFE_USER_SELECT,
   });
 
   return user;
