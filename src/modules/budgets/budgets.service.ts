@@ -4,7 +4,12 @@ import { prisma } from '../../shared/db/prisma.js';
 import { NotFoundError, BadRequestError } from '../../shared/errors/index.js';
 import { monthRange, periodDateFilter } from '../../shared/utils/calendar-range.js';
 import { CategoryType, GENERAL_BUDGET_CATEGORY, getCategoriesByType, getCategoryColor } from '../../shared/enums/index.js';
-import { isCustomCategoryName, toCustomCategoryId } from '../../shared/utils/categoryHelpers.js';
+import {
+  excludeZeroBalanceAdjustments,
+  isCustomCategoryName,
+  toCustomCategoryId,
+  zeroBalanceCategoryNames,
+} from '../../shared/utils/categoryHelpers.js';
 import type {
   CreateBudgetInput,
   UpdateBudgetInput,
@@ -190,8 +195,13 @@ export async function getBudgetSummary(query: BudgetSummaryQuery) {
     .filter((b) => isCustomCategoryName(b.categoryName))
     .map((b) => toCustomCategoryId(b.categoryName)!);
   const customCategories = customIds.length
-    ? await prisma.category.findMany({ where: { id: { in: customIds }, householdId }, select: { id: true, color: true } })
+    ? await prisma.category.findMany({ where: { id: { in: customIds }, householdId }, select: { id: true, name: true, color: true } })
     : [];
+  // "Zerar saldo" adjustments are not spending: they leave the GENERAL total and
+  // get no budget row of their own.
+  const zeroBalanceNames = zeroBalanceCategoryNames(
+    await prisma.category.findMany({ where: { householdId }, select: { id: true, name: true } })
+  );
   const customColorMap = new Map(customCategories.map((c) => [c.id, c.color ?? '#64748B']));
 
   function categoryColor(categoryName: string): string {
@@ -220,6 +230,7 @@ export async function getBudgetSummary(query: BudgetSummaryQuery) {
   const spendingByCategory = new Map<string, number>();
   const spendingByType = new Map<string, number>();
   for (const g of spendingGroups) {
+    if (g.categoryName !== null && zeroBalanceNames.has(g.categoryName)) continue;
     const total = Number(g.total);
     if (g.categoryName !== null) {
       spendingByCategory.set(g.categoryName, (spendingByCategory.get(g.categoryName) ?? 0) + total);
@@ -227,7 +238,7 @@ export async function getBudgetSummary(query: BudgetSummaryQuery) {
     spendingByType.set(g.type, (spendingByType.get(g.type) ?? 0) + total);
   }
 
-  const budgetSummaries = budgets.map((budget) => {
+  const budgetSummaries = excludeZeroBalanceAdjustments(budgets, zeroBalanceNames).map((budget) => {
     const spending =
       budget.categoryName === GENERAL_BUDGET_CATEGORY
         ? (spendingByType.get(budget.type) ?? 0)
@@ -251,7 +262,7 @@ export async function getBudgetSummary(query: BudgetSummaryQuery) {
 
   return {
     budgets: budgetSummaries,
-    totalLimit: budgets.reduce((sum: number, b: { monthlyLimit: Prisma.Decimal }) => sum + b.monthlyLimit.toNumber(), 0),
+    totalLimit: budgetSummaries.reduce((sum, b) => sum + b.monthlyLimit, 0),
     totalSpending: budgetSummaries.reduce((sum: number, b: { spending: number }) => sum + b.spending, 0),
   };
 }

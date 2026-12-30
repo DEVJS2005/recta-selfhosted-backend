@@ -9,7 +9,13 @@ import {
 import { alignInstallmentDates, calendarDay, calendarParts, invoiceDueDate, invoicePeriod, monthRange, openInvoiceStart, periodDateFilter, previousMonth, type DateFilter } from '../../shared/utils/calendar-range.js';
 import { CategoryType, getCategoriesByType, getCategoryColor, AccountType, TransactionType, CATEGORY_NAME_DISPLAY } from '../../shared/enums/index.js';
 import { CategoryName } from '../../shared/enums/index.js';
-import { isCustomCategoryName, toCustomCategoryId, toCustomCategoryName } from '../../shared/utils/categoryHelpers.js';
+import {
+  excludeZeroBalanceAdjustments,
+  isCustomCategoryName,
+  toCustomCategoryId,
+  toCustomCategoryName,
+  zeroBalanceCategoryNames,
+} from '../../shared/utils/categoryHelpers.js';
 import { executeRecurringTransaction } from '../recurring-transactions/recurring-transactions.service.js';
 import { projectedInRange } from '../recurring-transactions/projected-occurrences.js';
 import { cardCompetenceDate } from '../../shared/utils/card-competence.js';
@@ -1498,11 +1504,17 @@ export async function getTransactionSummary(query: TransactionSummaryQuery) {
  */
 async function competenceRows(householdId:string,dateFilter?:DateFilter){
  const wide=dateFilter?.gte?{gte:new Date(dateFilter.gte.getTime()-92*86400000),...(dateFilter.lt?{lt:dateFilter.lt}:dateFilter.lte?{lte:dateFilter.lte}:{})}:dateFilter;
- const [rows,accounts]=await Promise.all([
+ const [rows,accounts,customCategories]=await Promise.all([
   prisma.transaction.findMany({where:{householdId,...(wide&&{date:wide})},select:{type:true,amount:true,description:true,categoryName:true,date:true,attachmentUrl:true,accountId:true},orderBy:{date:'desc'}}),
-  prisma.account.findMany({where:{householdId},select:{id:true,type:true,closingDay:true,dueDay:true}})]);
+  prisma.account.findMany({where:{householdId},select:{id:true,type:true,closingDay:true,dueDay:true}}),
+  prisma.category.findMany({where:{householdId},select:{id:true,name:true}})]);
  const cards=new Map(accounts.map(a=>[a.id,a]));
- return rows.map(t=>({...t,competenceDate:cardCompetenceDate(t.date,t.accountId?cards.get(t.accountId):null)})).filter(t=>{
+ // Statistics only (summary, by-category, monthly recap, heatmap): "Zerar saldo"
+ // adjustments are not income/spending, so they leave every total, count, top/
+ // largest category and insight derived from these rows. The transaction list and
+ // account balances are untouched.
+ const reportable=excludeZeroBalanceAdjustments(rows,zeroBalanceCategoryNames(customCategories));
+ return reportable.map(t=>({...t,competenceDate:cardCompetenceDate(t.date,t.accountId?cards.get(t.accountId):null)})).filter(t=>{
    const d=t.competenceDate;
    return (!dateFilter?.gte||d>=dateFilter.gte)&&(!dateFilter?.lt||d<dateFilter.lt)&&(!dateFilter?.lte||d<=dateFilter.lte);
  });
