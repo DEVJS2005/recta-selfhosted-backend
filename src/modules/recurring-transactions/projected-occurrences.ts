@@ -17,8 +17,19 @@ export interface ExistingOccurrence {
 const DAY = 24 * 60 * 60 * 1000;
 const amountOf = (v: ExistingOccurrence['amount']) => typeof v === 'number' ? v : v.toNumber();
 const dayOf = (d: Date) => d.toISOString().slice(0, 10);
+/**
+ * Descriptions compare exact after trim/case, except a trailing installment
+ * counter: a manual launch "Financiamento Caixa 2/420" is the occurrence of the
+ * rule "Financiamento Caixa". Only the counter at the very end is dropped
+ * (" 2/420", " (2/420)", " - 2/420"); the rest must still match exactly, so a
+ * different purchase in the same category never claims the rule.
+ */
 export const normDescription = (s: string | null | undefined) =>
-  (s ?? '').trim().toLocaleLowerCase('pt-BR');
+  (s ?? '')
+    .trim()
+    .toLocaleLowerCase('pt-BR')
+    .replace(/(?:\s+\(\d+\s*\/\s*\d+\)|\s+[-–—]\s*\d+\s*\/\s*\d+|\s+\d+\s*\/\s*\d+)$/, '')
+    .trim();
 
 /**
  * Whether an actual entry can be the materialization of a projected occurrence, by
