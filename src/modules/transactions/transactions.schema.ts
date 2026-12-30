@@ -48,7 +48,7 @@ export const createTransactionSchema = z.object({
   // Split expense fields (only for EXPENSE transactions in shared households)
   isSplit: z.boolean().optional().default(false),
   splits: z.array(transactionSplitInputSchema).optional(), // Array of splits when isSplit is true
-  clientId: z.string().uuid().optional(), // Idempotency key: a retry with the same clientId returns the existing transaction
+  clientId: z.string().uuid().optional(), // Idempotency key: a retry with the same clientId and payload returns the existing transaction; a different payload is a 409
 }).refine((data) => {
   // If type is TRANSFER, fromAccountId and toAccountId are required
   if (data.type === TransactionType.TRANSFER) {
@@ -209,7 +209,7 @@ export const batchCreateTransactionsSchema = z.object({
       installmentId: z.string().optional(),
       installmentNumber: z.number().int().positive().optional(),
       totalInstallments: z.number().int().positive().optional(),
-      clientId: z.string().uuid().optional(), // Idempotency key per row: rows already created are skipped on retry
+      clientId: z.string().uuid().optional(), // Idempotency key per row: rows already created with the same payload are skipped on retry; a different payload is a 409
     })
   ).min(1).max(100),
 }).refine((data) => {
@@ -253,7 +253,7 @@ export const payInvoiceSchema = z.object({
   amount: money().positive().optional(), // Valor a pagar (opcional, se não fornecido usa o total da fatura)
   month: z.string().regex(/^\d{4}-\d{2}$/, 'Month must be in format YYYY-MM'), // "YYYY-MM"
   description: z.string().max(255).optional(),
-  clientId: z.string().uuid().optional(), // Idempotency key: a retry returns the existing payment
+  clientId: z.string().uuid().optional(), // Idempotency key: a retry with the same payload returns the existing payment; a different payload is a 409
 });
 
 export type PayInvoiceInput = z.infer<typeof payInvoiceSchema>;
