@@ -48,6 +48,18 @@ test('write access requires its separate token and never upgrades the read token
   assert.deepEqual(identity?.scopes, ['read', 'write']);
 });
 
+test('opt-in expiry: expired service tokens grant nothing', () => {
+  const now = new Date('2027-01-01T00:00:00Z');
+  const expired = { ...bothConfig, tokenExpiresAt: '2026-12-31T00:00:00Z', writeTokenExpiresAt: '2026-12-31T00:00:00Z' };
+  assert.deepEqual(getMcpServiceTokenScopes(token, expired, now), []);
+  assert.deepEqual(getMcpServiceTokenScopes(writeToken, expired, now), []);
+  const fresh = { ...bothConfig, tokenExpiresAt: '2027-06-01T00:00:00Z' };
+  assert.deepEqual(getMcpServiceTokenScopes(token, fresh, now), ['read']);
+  // Unparseable expiry fails closed; read expiry never affects the write token.
+  assert.deepEqual(getMcpServiceTokenScopes(token, { ...bothConfig, tokenExpiresAt: 'not-a-date' }, now), []);
+  assert.deepEqual(getMcpServiceTokenScopes(writeToken, { ...bothConfig, tokenExpiresAt: '2020-01-01T00:00:00Z' }, now), ['read', 'write']);
+});
+
 test('identical read/write hashes fail closed', () => {
   const same = { ...config, writeTokenSha256: config.tokenSha256 };
   assert.deepEqual(getMcpServiceTokenScopes(token, same), []);

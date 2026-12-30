@@ -31,8 +31,9 @@ const envSchema = z.object({
   AUTH_MODE: z.enum(['firebase', 'local']).default('firebase'),
   // Secret for signing local-mode JWTs (HS256). Required when AUTH_MODE=local.
   AUTH_JWT_SECRET: z.string().min(32).optional(),
-  // Local-mode access token lifetime, in hours (default 720h = 30 days).
-  AUTH_TOKEN_TTL_HOURS: z.coerce.number().positive().default(720),
+  // Local-mode access token lifetime, in hours (default 168h = 7 days, max 720h).
+  // Shorter is safer: there is no refresh flow, revocation is via tokenVersion.
+  AUTH_TOKEN_TTL_HOURS: z.coerce.number().positive().max(720).default(168),
   // Whether local-mode auth requires a verified email. Self-host often has no mail
   // sender, so this defaults to false (unverified users can sign in).
   AUTH_REQUIRE_EMAIL_VERIFICATION: booleanFromEnv(false),
@@ -94,6 +95,10 @@ const envSchema = z.object({
   MCP_SERVICE_WRITE_TOKEN_SHA256: z.preprocess((v) => (typeof v === 'string' && v.trim() === '' ? undefined : v), z.string().regex(/^[a-fA-F0-9]{64}$/).optional()),
   // Existing account either service token acts as. Required with either hash above.
   MCP_SERVICE_USER_EMAIL: z.preprocess((v) => (typeof v === 'string' && v.trim() === '' ? undefined : v), z.string().email().optional()),
+  // Optional expiry (ISO 8601) for each service token. Opt-in: unset = no expiry
+  // (rotate by changing the hash). Set it to force periodic rotation.
+  MCP_SERVICE_TOKEN_EXPIRES_AT: z.preprocess((v) => (typeof v === 'string' && v.trim() === '' ? undefined : v), z.string().datetime({ offset: true }).optional()),
+  MCP_SERVICE_WRITE_TOKEN_EXPIRES_AT: z.preprocess((v) => (typeof v === 'string' && v.trim() === '' ? undefined : v), z.string().datetime({ offset: true }).optional()),
 });
 
 function validateEnv() {
@@ -136,6 +141,15 @@ function validateEnv() {
     env.MCP_SERVICE_TOKEN_SHA256.toLowerCase() === env.MCP_SERVICE_WRITE_TOKEN_SHA256.toLowerCase()
   ) {
     console.error('❌ MCP read and write service tokens must be different credentials.');
+    process.exit(1);
+  }
+
+  if (env.MCP_SERVICE_TOKEN_EXPIRES_AT && !env.MCP_SERVICE_TOKEN_SHA256) {
+    console.error('❌ MCP_SERVICE_TOKEN_EXPIRES_AT requires MCP_SERVICE_TOKEN_SHA256.');
+    process.exit(1);
+  }
+  if (env.MCP_SERVICE_WRITE_TOKEN_EXPIRES_AT && !env.MCP_SERVICE_WRITE_TOKEN_SHA256) {
+    console.error('❌ MCP_SERVICE_WRITE_TOKEN_EXPIRES_AT requires MCP_SERVICE_WRITE_TOKEN_SHA256.');
     process.exit(1);
   }
 
