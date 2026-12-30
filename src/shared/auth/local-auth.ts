@@ -55,6 +55,8 @@ export interface JwtPayload {
   sub: string;
   email: string;
   email_verified: boolean;
+  /** Token version at issuance; must match User.tokenVersion (revocation). */
+  tv?: number;
   iat?: number;
   exp?: number;
 }
@@ -77,14 +79,34 @@ export function signJwt(
   return `${signingInput}.${signature}`;
 }
 
+export interface VerifyJwtOptions {
+  /** Injectable clock (seconds since epoch) for tests. */
+  nowSeconds?: number;
+  /** Reject tokens whose exp-iat exceeds this, even if correctly signed. */
+  maxTtlSeconds?: number;
+}
+
 /**
- * Verify an HS256 JWT and return its payload. Throws on malformed token, bad signature,
- * or expiry.
+ * Verify an HS256 JWT and return its payload. Strict/fail-closed: the header
+ * must declare alg=HS256/typ=JWT (no alg confusion), exp is required and must
+ * be in the future, iat must not be in the future (60s clock skew), and
+ * sub/email/tv must be well-formed. Throws on any violation.
  */
-export function verifyJwt(token: string, secret: string): JwtPayload {
+export function verifyJwt(token: string, secret: string, options: VerifyJwtOptions = {}): JwtPayload {
   const parts = token.split('.');
   if (parts.length !== 3) throw new Error('Malformed token');
   const [headerB64, payloadB64, signatureB64] = parts;
+
+  let header: { alg?: unknown; typ?: unknown };
+  try {
+    header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8'));
+  } catch {
+    throw new Error('Malformed header');
+  }
+  if (header.alg !== 'HS256' || header.typ !== 'JWT') {
+    throw new Error('Unexpected alg/typ');
+  }
+
   const signingInput = `${headerB64}.${payloadB64}`;
   const expected = crypto.createHmac('sha256', secret).update(signingInput).digest('base64url');
 
@@ -94,9 +116,27 @@ export function verifyJwt(token: string, secret: string): JwtPayload {
     throw new Error('Invalid signature');
   }
 
-  const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as JwtPayload;
-  if (typeof payload.exp === 'number' && payload.exp < Math.floor(Date.now() / 1000)) {
-    throw new Error('Token expired');
+  let payload: JwtPayload;
+  try {
+    payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as JwtPayload;
+  } catch {
+    throw new Error('Malformed payload');
+  }
+
+  const now = options.nowSeconds ?? Math.floor(Date.now() / 1000);
+  if (typeof payload.sub !== 'string' || payload.sub.length === 0) throw new Error('Missing sub');
+  if (typeof payload.email !== 'string' || payload.email.length === 0) throw new Error('Missing email');
+  if (typeof payload.exp !== 'number' || !Number.isFinite(payload.exp)) throw new Error('Missing exp');
+  if (payload.exp <= now) throw new Error('Token expired');
+  if (payload.iat !== undefined) {
+    if (typeof payload.iat !== 'number' || !Number.isFinite(payload.iat)) throw new Error('Invalid iat');
+    if (payload.iat > now + 60) throw new Error('Token issued in the future');
+    if (options.maxTtlSeconds !== undefined && payload.exp - payload.iat > options.maxTtlSeconds) {
+      throw new Error('Token TTL exceeds maximum');
+    }
+  }
+  if (payload.tv !== undefined && (!Number.isInteger(payload.tv) || payload.tv < 0)) {
+    throw new Error('Invalid tv');
   }
   return payload;
 }
