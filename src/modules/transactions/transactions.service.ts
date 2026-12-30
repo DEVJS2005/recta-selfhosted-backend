@@ -11,6 +11,8 @@ import { CategoryType, getCategoriesByType, getCategoryColor, AccountType, Trans
 import { CategoryName } from '../../shared/enums/index.js';
 import { isCustomCategoryName, toCustomCategoryId, toCustomCategoryName } from '../../shared/utils/categoryHelpers.js';
 import { executeRecurringTransaction } from '../recurring-transactions/recurring-transactions.service.js';
+import { projectedInRange } from '../recurring-transactions/projected-occurrences.js';
+import { cardCompetenceDate } from '../../shared/utils/card-competence.js';
 import { isUniqueViolation } from './idempotency.js';
 import { transactionsForAccount } from './account-filter.js';
 import { clientAttachmentUrl, invoicePaymentCardId, isInvoicePayment, notInvoicePayment, notInvoicePaymentSql } from './invoice-payment.js';
@@ -1488,32 +1490,26 @@ export async function getTransactionSummary(query: TransactionSummaryQuery) {
 /**
  * Income/expense totals of a household in one aggregate query.
  *
- * Transfers and allocations are left out, card purchases count on their own date and invoice
+ * Transfers and allocations are left out, card purchases count in their invoice due month and invoice
  * payments are left out (they only move money to the card; fdbk #170), expenses count by
  * absolute value, and transactionCount counts every row in the period. The date bounds are
  * passed exactly as the Prisma filter did.
  */
+async function competenceRows(householdId:string,dateFilter?:DateFilter){
+ const wide=dateFilter?.gte?{gte:new Date(dateFilter.gte.getTime()-92*86400000),...(dateFilter.lt?{lt:dateFilter.lt}:dateFilter.lte?{lte:dateFilter.lte}:{})}:dateFilter;
+ const [rows,accounts]=await Promise.all([
+  prisma.transaction.findMany({where:{householdId,...(wide&&{date:wide})},select:{type:true,amount:true,description:true,categoryName:true,date:true,attachmentUrl:true,accountId:true},orderBy:{date:'desc'}}),
+  prisma.account.findMany({where:{householdId},select:{id:true,type:true,closingDay:true,dueDay:true}})]);
+ const cards=new Map(accounts.map(a=>[a.id,a]));
+ return rows.map(t=>({...t,competenceDate:cardCompetenceDate(t.date,t.accountId?cards.get(t.accountId):null)})).filter(t=>{
+   const d=t.competenceDate;
+   return (!dateFilter?.gte||d>=dateFilter.gte)&&(!dateFilter?.lt||d<dateFilter.lt)&&(!dateFilter?.lte||d<=dateFilter.lte);
+ });
+}
 async function sumIncomeAndExpenses(householdId: string, dateFilter?: DateFilter) {
-  const reportable = notInvoicePaymentSql('t');
-  const rows = await prisma.$queryRaw<Array<{ income: string; expenses: string; count: number }>>`
-    SELECT
-      COALESCE(SUM(t."amount") FILTER (WHERE t."type" = 'INCOME' AND ${reportable}), 0)::text AS "income",
-      COALESCE(SUM(ABS(t."amount")) FILTER (WHERE t."type" = 'EXPENSE' AND ${reportable}), 0)::text AS "expenses",
-      COUNT(*)::int AS "count"
-    FROM "transactions" t
-    WHERE t."household_id" = ${householdId}::uuid
-      ${dateFilter?.gte ? Prisma.sql`AND t."date" >= ${dateFilter.gte}` : Prisma.empty}
-      ${dateFilter?.lt ? Prisma.sql`AND t."date" < ${dateFilter.lt}` : Prisma.empty}
-      ${dateFilter?.lte ? Prisma.sql`AND t."date" <= ${dateFilter.lte}` : Prisma.empty}
-  `;
-  const income = Number(rows[0]?.income ?? 0);
-  const expenses = Number(rows[0]?.expenses ?? 0);
-  return {
-    income,
-    expenses,
-    balance: income - expenses,
-    transactionCount: rows[0]?.count ?? 0,
-  };
+ const rows=await competenceRows(householdId!,dateFilter); let income=0,expenses=0;
+ for(const t of rows){ if(isInvoicePayment(t.attachmentUrl))continue; const a=t.amount.toNumber(); if(t.type===TransactionType.INCOME)income+=a; else if(t.type===TransactionType.EXPENSE)expenses+=Math.abs(a); }
+ return {income,expenses,balance:income-expenses,transactionCount:rows.length};
 }
 
 /**
@@ -1532,26 +1528,10 @@ export async function getSpendingByCategory(query: TransactionSummaryQuery) {
   const expenseCategoryNames = [...expenseSystem, ...customExpense.map((c) => toCustomCategoryName(c.id))];
   const customColorMap = new Map(customExpense.map((c) => [toCustomCategoryName(c.id), c.color ?? '#64748B']));
 
-  const result = await prisma.transaction.groupBy({
-    by: ['categoryName'],
-    where: {
-      householdId,
-      ...(dateFilter && { date: dateFilter }),
-      categoryName: { in: expenseCategoryNames },
-      // Card purchases are already here; their invoice payment would count them twice (fdbk #170).
-      ...notInvoicePayment,
-    },
-    _sum: {
-      amount: true,
-    },
-    _count: true,
-    orderBy: {
-      _sum: {
-        amount: 'asc', // Most negative (highest spending) first
-      },
-    },
-  });
-
+  const rows=(await competenceRows(householdId!,dateFilter)).filter(t=>t.categoryName&&expenseCategoryNames.includes(t.categoryName)&&!isInvoicePayment(t.attachmentUrl));
+  const grouped=new Map<string,{categoryName:string;total:number;count:number}>();
+  for(const t of rows){const g=grouped.get(t.categoryName!)??{categoryName:t.categoryName!,total:0,count:0};g.total+=Math.abs(t.amount.toNumber());g.count++;grouped.set(t.categoryName!,g);}
+  const result=[...grouped.values()].sort((a,b)=>b.total-a.total);
   return result.map((r) => {
     if (!r.categoryName) return null;
     const color = isCustomCategoryName(r.categoryName)
@@ -1560,8 +1540,8 @@ export async function getSpendingByCategory(query: TransactionSummaryQuery) {
     return {
       categoryName: r.categoryName,
       categoryColor: color,
-      total: Math.abs(r._sum?.amount?.toNumber() || 0),
-      count: r._count,
+      total: r.total,
+      count: r.count,
     };
   }).filter((r): r is { categoryName: string; categoryColor: string; total: number; count: number } => r !== null);
 }
@@ -1586,23 +1566,7 @@ export async function getMonthlyRecap(query: { householdId: string; month?: stri
   const prevDateFilter = monthRange(previousMonth(targetMonth));
 
   // Get all transactions for the month (only the columns the recap reads)
-  const transactions = await prisma.transaction.findMany({
-    where: {
-      householdId,
-      date: dateFilter,
-    },
-    select: {
-      type: true,
-      amount: true,
-      description: true,
-      categoryName: true,
-      date: true,
-      attachmentUrl: true,
-    },
-    orderBy: {
-      date: 'desc',
-    },
-  });
+  const transactions = await competenceRows(householdId, dateFilter);
 
   // Calculate current month stats
   let income = 0;
@@ -1756,28 +1720,10 @@ export async function getSpendingHeatmap(householdId: string, month?: string) {
 
   // Use raw SQL for efficient aggregation by day
   // This groups expenses by day of month and sums them
-  const dailySpending = await prisma.$queryRaw<Array<{ day: number; amount: string }>>`
-    SELECT 
-      EXTRACT(DAY FROM date)::integer as day,
-      SUM(ABS(amount))::text as amount
-    FROM "transactions"
-    WHERE "household_id" = ${householdId}::uuid
-      AND date >= ${monthStart}
-      AND date < ${nextMonthStart}
-      AND type = 'EXPENSE'
-      AND ${notInvoicePaymentSql()}
-    GROUP BY EXTRACT(DAY FROM date)
-    ORDER BY day
-  `;
-
-  // Convert to the expected format and fill in missing days
+  const rows=await competenceRows(householdId,{gte:monthStart,lt:nextMonthStart});
+  const spendingMap=new Map<number,number>();
+  for(const t of rows){if(t.type!==TransactionType.EXPENSE||isInvoicePayment(t.attachmentUrl))continue;const day=t.competenceDate.getUTCDate();spendingMap.set(day,(spendingMap.get(day)||0)+Math.abs(t.amount.toNumber()));}
   const daysInMonth = new Date(year, monthNum, 0).getDate();
-  const spendingMap = new Map<number, number>();
-  
-  for (const row of dailySpending) {
-    spendingMap.set(row.day, parseFloat(row.amount));
-  }
-
   // Build complete array with all days of the month
   const data: Array<{ day: number; amount: number }> = [];
   let total = 0;
@@ -1896,6 +1842,12 @@ export async function calculateCreditCardInvoice(
 
   // Get total count for pagination info
   const totalCount = await prisma.transaction.count({ where: whereClause });
+  const existingInPeriod = await prisma.transaction.findMany({
+    where: { accountId, householdId, date: period },
+    select: { date: true, type: true, amount: true, accountId: true, categoryName: true, description: true, recurringTransactionId: true },
+  });
+  const projectedTransactions = await projectedInRange(householdId, period, existingInPeriod, accountId);
+  const projectedTotal = projectedTransactions.reduce((sum, t) => sum + (t.type === TransactionType.INCOME ? -Math.abs(t.amount) : Math.abs(t.amount)), 0);
 
   return {
     data: {
@@ -1911,6 +1863,9 @@ export async function calculateCreditCardInvoice(
         ...t,
         amount: t.amount.toNumber(),
       })),
+      projectedTransactions: projectedTransactions.map(({ account: _account, frequency: _frequency, isNext: _isNext, ...item }) => item),
+      projectedTotal,
+      totalWithProjected: Math.max(0, invoiceTotal + projectedTotal),
     },
     pagination: {
       nextCursor,

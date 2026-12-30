@@ -58,7 +58,7 @@ export function registerPlanningTools(tool: ToolFn, ctx: ToolContext): void {
 
   const periodHelp =
     'Período: month (YYYY-MM) ou startDate/endDate (YYYY-MM-DD, inclusivos). Sem nada, usa o mês atual. ' +
-    'Compras no cartão contam na data da compra; pagamento de fatura e transferências não contam.';
+    'Compras no cartão contam no mês do vencimento da fatura; pagamento de fatura e transferências não contam.';
 
   const period = (month?: string, startDate?: string, endDate?: string) =>
     month || startDate || endDate ? { month, startDate, endDate } : { month: currentMonth() };

@@ -22,6 +22,8 @@ import type {
   DashboardHeatmapDay,
 } from './dashboard.schema.js';
 import { isInvoicePayment, notInvoicePaymentSql } from '../transactions/invoice-payment.js';
+import { projectedInRange, summarizeProjected } from '../recurring-transactions/projected-occurrences.js';
+import { cardCompetenceDate, competenceQueryRange, inCompetenceMonth } from '../../shared/utils/card-competence.js';
 
 /**
  * Columns the month summaries actually read (summary, category breakdown, fixed vs
@@ -34,11 +36,12 @@ const summaryTransactionSelect = {
   categoryName: true,
   recurringTransactionId: true,
   attachmentUrl: true,
+  date: true,
+  description: true,
 } as const;
 
 /**
- * Whether a row counts as income or expense in the dashboard. Card purchases count on their own
- * date and category, like any expense; the invoice payment only moves money to the card and would
+ * Whether a row counts as income or expense in the dashboard. Card purchases count in their invoice due month, like any expense; the invoice payment only moves money to the card and would
  * count them twice (fdbk #170). Transfers and allocations never count.
  */
 function isReportable(t: { type: string; attachmentUrl: string | null }): boolean {
@@ -57,8 +60,9 @@ export async function getDashboardOverview(query: DashboardOverviewQuery): Promi
 
   // Fetch all data in parallel
   const [
-    currentMonthTransactions,
-    previousMonthTransactions,
+    currentMonthTransactionsRaw,
+    previousMonthTransactionsRaw,
+    accounts,
     budgets,
     recurringTransactionsRaw,
     last12MonthsData,
@@ -68,7 +72,7 @@ export async function getDashboardOverview(query: DashboardOverviewQuery): Promi
     prisma.transaction.findMany({
       where: {
         householdId,
-        date: monthDates,
+        date: competenceQueryRange(month),
       },
       select: summaryTransactionSelect,
     }),
@@ -76,10 +80,11 @@ export async function getDashboardOverview(query: DashboardOverviewQuery): Promi
     prisma.transaction.findMany({
       where: {
         householdId,
-        date: prevMonthDates,
+        date: competenceQueryRange(previousMonth(month)),
       },
       select: summaryTransactionSelect,
     }),
+    prisma.account.findMany({ where: { householdId }, select: { id: true, type: true, closingDay: true, dueDay: true } }),
     // Budgets for current month
     prisma.budget.findMany({
       where: {
@@ -94,9 +99,12 @@ export async function getDashboardOverview(query: DashboardOverviewQuery): Promi
     // Last 12 months aggregated (balance evolution); the last 6 feed the monthly comparison
     getMonthlyAggregates(householdId, 12, month),
     // Heatmap (daily spending)
-    getHeatmapData(householdId, month),
+    Promise.resolve(null),
   ]);
   const last6MonthsData = last12MonthsData.slice(-6);
+  const cardById = new Map(accounts.map((a) => [a.id, a]));
+  const currentMonthTransactions = currentMonthTransactionsRaw.filter((t) => inCompetenceMonth(t.date, month, t.accountId ? cardById.get(t.accountId) : null));
+  const previousMonthTransactions = previousMonthTransactionsRaw.filter((t) => inCompetenceMonth(t.date, previousMonth(month), t.accountId ? cardById.get(t.accountId) : null));
 
   // Infer transaction type from category for recurring transactions
   const incomeCategories = getCategoriesByType(CategoryType.INCOME);
@@ -107,6 +115,8 @@ export async function getDashboardOverview(query: DashboardOverviewQuery): Promi
       : TransactionType.EXPENSE,
   }));
 
+  const projectedTransactions = (await projectedInRange(householdId, competenceQueryRange(month), currentMonthTransactionsRaw)).filter((t) => inCompetenceMonth(new Date(`${t.date}T00:00:00Z`), month, t.account));
+  const projectedTotals = summarizeProjected(projectedTransactions);
   // Calculate summary
   const summary = calculateSummary(currentMonthTransactions);
   const previousSummary = calculateSummary(previousMonthTransactions);
@@ -119,6 +129,7 @@ export async function getDashboardOverview(query: DashboardOverviewQuery): Promi
 
   // Calculate category breakdown
   const categoryBreakdown = calculateCategoryBreakdown(currentMonthTransactions);
+  const heatmapData = buildHeatmap(currentMonthTransactions, month, cardById);
 
   // Monthly comparison (last 6 months)
   const monthlyComparison = formatMonthlyComparison(last6MonthsData);
@@ -141,6 +152,13 @@ export async function getDashboardOverview(query: DashboardOverviewQuery): Promi
 
   return {
     summary,
+    projected: {
+      ...projectedTotals,
+      totalIncome: summary.totalIncome + projectedTotals.income,
+      totalExpense: summary.totalExpense + projectedTotals.expense,
+      totalBalance: summary.balance + projectedTotals.balance,
+      transactions: projectedTransactions.map(({ account: _account, frequency: _frequency, isNext: _isNext, ...item }) => item),
+    },
     trend,
     forecast,
     categoryBreakdown,
@@ -148,7 +166,7 @@ export async function getDashboardOverview(query: DashboardOverviewQuery): Promi
     balanceEvolution,
     fixedVsVariable,
     budgetVsRealized,
-    heatmap,
+    heatmap: heatmapData,
   };
 }
 
@@ -380,30 +398,15 @@ function calculateCategoryBreakdown(
  * as the per-month loads: income/expense only (transfers and allocations excluded), all
  * paid states, card purchases included and invoice payments excluded (fdbk #170).
  */
-async function getMonthlyAggregates(
-  householdId: string,
-  months: number,
-  currentMonth: string
-): Promise<MonthlyTotals[]> {
+async function getMonthlyAggregates(householdId:string, months:number, currentMonth:string): Promise<MonthlyTotals[]> {
   const { start, endExclusive } = monthWindowDateRange(currentMonth, months);
-
-  // "date"::timestamp keeps the DATE a plain calendar date (no session time zone involved).
-  const rows = await prisma.$queryRaw<MonthlyTypeSumRow[]>`
-    SELECT
-      to_char("date"::timestamp, 'YYYY-MM') AS month,
-      type::text AS type,
-      SUM(amount)::text AS "total",
-      SUM(ABS(amount))::text AS "absTotal"
-    FROM "transactions"
-    WHERE "household_id" = ${householdId}::uuid
-      AND "date" >= ${start}::date
-      AND "date" < ${endExclusive}::date
-      AND type IN ('INCOME', 'EXPENSE')
-      AND ${notInvoicePaymentSql()}
-    GROUP BY 1, 2
-  `;
-
-  return bucketMonthlyTotals(rows, currentMonth, months);
+  const [rows, accounts] = await Promise.all([
+    prisma.transaction.findMany({ where:{householdId,date:{gte:new Date(new Date(`${start}T00:00:00Z`).getTime()-92*86400000),lt:new Date(`${endExclusive}T00:00:00Z`)},type:{in:[TransactionType.INCOME,TransactionType.EXPENSE]}}, select:{date:true,type:true,amount:true,accountId:true,attachmentUrl:true} }),
+    prisma.account.findMany({where:{householdId},select:{id:true,type:true,closingDay:true,dueDay:true}}),
+  ]);
+  const cards=new Map(accounts.map(a=>[a.id,a])); const grouped=new Map<string,MonthlyTypeSumRow>();
+  for(const t of rows){ if(!isReportable(t)) continue; const d=cardCompetenceDate(t.date,t.accountId?cards.get(t.accountId):null); const month=`${d.getUTCFullYear()}-${String(d.getUTCMonth()+1).padStart(2,'0')}`; const key=`${month}:${t.type}`; const amt=t.amount.toNumber(); const row=grouped.get(key)??{month,type:t.type,total:'0',absTotal:'0'}; row.total=String(Number(row.total)+amt); row.absTotal=String(Number(row.absTotal)+Math.abs(amt)); grouped.set(key,row); }
+  return bucketMonthlyTotals([...grouped.values()], currentMonth, months);
 }
 
 /**
@@ -554,45 +557,14 @@ function calculateBudgetVsRealized(
   });
 }
 
-/**
- * Get heatmap data for daily spending
- */
-async function getHeatmapData(
-  householdId: string,
-  month: string
-): Promise<{ month: string; data: DashboardHeatmapDay[]; total: number; daysInMonth: number }> {
+function buildHeatmap(transactions: Array<{type:string;amount:{toNumber:()=>number}|number;attachmentUrl:string|null;date:Date;accountId:string|null}>, month:string, cardById:Map<string,{type:string;closingDay:number|null;dueDay:number|null}>) {
   const [year, monthNum] = month.split('-').map(Number);
-  const { gte: monthStart, lt: nextMonthStart } = monthRange(month);
-  const daysInMonth = new Date(year, monthNum, 0).getDate();
-
-  // Use raw SQL for efficient aggregation
-  const dailySpending = await prisma.$queryRaw<Array<{ day: number; amount: string }>>`
-    SELECT 
-      EXTRACT(DAY FROM date)::integer as day,
-      SUM(ABS(amount))::text as amount
-    FROM "transactions"
-    WHERE "household_id" = ${householdId}::uuid
-      AND date >= ${monthStart}
-      AND date < ${nextMonthStart}
-      AND type = 'EXPENSE'
-      AND ${notInvoicePaymentSql()}
-    GROUP BY EXTRACT(DAY FROM date)
-    ORDER BY day
-  `;
-
-  const spendingMap = new Map<number, number>();
-  for (const row of dailySpending) {
-    spendingMap.set(row.day, parseFloat(row.amount));
+  const daysInMonth = new Date(year!, monthNum!, 0).getDate();
+  const data = Array.from({length:daysInMonth},(_,i)=>({day:i+1,amount:0}));
+  for (const t of transactions) {
+    if (t.type !== TransactionType.EXPENSE || !isReportable(t)) continue;
+    const day = cardCompetenceDate(t.date, t.accountId ? cardById.get(t.accountId) : null).getUTCDate();
+    if (data[day-1]) data[day-1]!.amount += Math.abs(typeof t.amount==='number'?t.amount:t.amount.toNumber());
   }
-
-  const data: DashboardHeatmapDay[] = [];
-  let total = 0;
-
-  for (let day = 1; day <= daysInMonth; day++) {
-    const amount = spendingMap.get(day) || 0;
-    data.push({ day, amount });
-    total += amount;
-  }
-
-  return { month, data, total, daysInMonth };
+  return { month, data, total: data.reduce((a,d)=>a+d.amount,0), daysInMonth };
 }
