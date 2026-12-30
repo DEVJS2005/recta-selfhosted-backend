@@ -31,17 +31,35 @@ export const dashboardPreferencesSchema = z.object({
 });
 
 /**
+ * Avatar URL: https only, no embedded credentials (userinfo can disguise the
+ * real host, e.g. https://trusted.example@evil.example/avatar.png).
+ */
+export function isSafeAvatarUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return (
+      url.protocol === 'https:' &&
+      url.hostname.length > 0 &&
+      url.username === '' &&
+      url.password === ''
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Update user preferences input
  */
 export const updateUserPreferencesSchema = z.object({
   displayName: z.string().min(1).max(100).optional(),
-  // Avatar por URL: somente https (rejeita javascript:/data:); null remove.
+  // Avatar por URL: somente https sem credenciais embutidas; null remove.
   avatarUrl: z
     .string()
     .max(2048)
     .url()
-    .refine((value) => value.startsWith('https://'), {
-      message: 'avatarUrl must be an https URL',
+    .refine(isSafeAvatarUrl, {
+      message: 'avatarUrl must be an https URL without embedded credentials',
     })
     .nullable()
     .optional(),
