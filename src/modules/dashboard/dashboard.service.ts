@@ -25,6 +25,10 @@ import type {
 import { isInvoicePayment, notInvoicePaymentSql } from '../transactions/invoice-payment.js';
 import { normDescription, projectedInRange, summarizeProjected } from '../recurring-transactions/projected-occurrences.js';
 import { cardCompetenceDate, competenceQueryRange, inCompetenceMonth } from '../../shared/utils/card-competence.js';
+import {
+  excludeZeroBalanceAdjustments,
+  zeroBalanceCategoryNames,
+} from '../../shared/utils/categoryHelpers.js';
 
 /**
  * Columns the month summaries actually read (summary, category breakdown, fixed vs
@@ -43,7 +47,15 @@ const summaryTransactionSelect = {
 
 /**
  * Whether a row counts as income or expense in the dashboard. Card purchases count in their invoice due month, like any expense; the invoice payment only moves money to the card and would
- * count them twice (fdbk #170). Transfers and allocations never count.
+ * count them twice (fdbk #170). Transfers and allocations never count. "Zerar saldo"
+ * balance adjustments never count either: callers drop them with
+ * excludeZeroBalanceAdjustments before any summary/chart below (the adjustment still
+ * moved the account balance and stays in the transaction list). Consequently
+ * summary/trend/categoryBreakdown/monthlyComparison/balanceEvolution/fixedVsVariable/
+ * heatmap/budgetVsRealized/forecast and dailyCashFlow all describe real income and
+ * spending only, and dailyCashFlow still reconciles with summary/projected totals.
+ * balanceEvolution is the running sum of those monthly flows, not the account
+ * balance, so an adjustment does not appear in it.
  */
 function isReportable(t: { type: string; attachmentUrl: string | null }): boolean {
   if (t.type === TransactionType.TRANSFER || t.type === TransactionType.ALLOCATION) return false;
@@ -68,6 +80,7 @@ export async function getDashboardOverview(query: DashboardOverviewQuery): Promi
     last12MonthsData,
     heatmap,
     recurringRules,
+    customCategories,
   ] = await Promise.all([
     // Current month transactions
     prisma.transaction.findMany({
@@ -103,13 +116,24 @@ export async function getDashboardOverview(query: DashboardOverviewQuery): Promi
       where: { householdId, isActive: true },
       select: { id: true, accountId: true, categoryName: true, description: true, amount: true, frequency: true },
     }),
+    prisma.category.findMany({ where: { householdId }, select: { id: true, name: true } }),
   ]);
+  const zeroBalanceNames = zeroBalanceCategoryNames(customCategories);
   const last6MonthsData = last12MonthsData.slice(-6);
   const cardById = new Map(accounts.map((a) => [a.id, a]));
-  const currentMonthTransactions = currentMonthTransactionsRaw.filter((t) => inCompetenceMonth(t.date, month, t.accountId ? cardById.get(t.accountId) : null));
-  const previousMonthTransactions = previousMonthTransactionsRaw.filter((t) => inCompetenceMonth(t.date, previousMonth(month), t.accountId ? cardById.get(t.accountId) : null));
+  const currentMonthTransactions = excludeZeroBalanceAdjustments(
+    currentMonthTransactionsRaw.filter((t) => inCompetenceMonth(t.date, month, t.accountId ? cardById.get(t.accountId) : null)),
+    zeroBalanceNames
+  );
+  const previousMonthTransactions = excludeZeroBalanceAdjustments(
+    previousMonthTransactionsRaw.filter((t) => inCompetenceMonth(t.date, previousMonth(month), t.accountId ? cardById.get(t.accountId) : null)),
+    zeroBalanceNames
+  );
 
-  const projectedTransactions = (await projectedInRange(householdId, competenceQueryRange(month), currentMonthTransactionsRaw)).filter((t) => inCompetenceMonth(new Date(`${t.date}T00:00:00Z`), month, t.account));
+  const projectedTransactions = excludeZeroBalanceAdjustments(
+    (await projectedInRange(householdId, competenceQueryRange(month), currentMonthTransactionsRaw)).filter((t) => inCompetenceMonth(new Date(`${t.date}T00:00:00Z`), month, t.account)),
+    zeroBalanceNames
+  );
   const projectedTotals = summarizeProjected(projectedTransactions);
   // Calculate summary
   const summary = calculateSummary(currentMonthTransactions);
@@ -120,7 +144,7 @@ export async function getDashboardOverview(query: DashboardOverviewQuery): Promi
 
   // Forecast: each of the next 6 months is that month's actuals plus its projected
   // recurring occurrences (deduplicated, card competence by invoice due date).
-  const forecast = await calculateForecast(householdId, month, summary.balance, cardById);
+  const forecast = await calculateForecast(householdId, month, summary.balance, cardById, zeroBalanceNames);
 
   // Calculate category breakdown
   const categoryBreakdown = calculateCategoryBreakdown(currentMonthTransactions);
@@ -139,7 +163,7 @@ export async function getDashboardOverview(query: DashboardOverviewQuery): Promi
   const fixedVsVariable = calculateFixedVsVariable(
     currentMonthTransactions,
     projectedTransactions,
-    recurringRules.map((r) => ({ ...r, amount: r.amount.toNumber() }))
+    excludeZeroBalanceAdjustments(recurringRules, zeroBalanceNames).map((r) => ({ ...r, amount: r.amount.toNumber() }))
   );
 
   // Daily cash flow on that same basis (see buildDailyCashFlow).
@@ -160,7 +184,7 @@ export async function getDashboardOverview(query: DashboardOverviewQuery): Promi
 
   // Budget vs Realized
   const budgetVsRealized = calculateBudgetVsRealized(
-    budgets,
+    excludeZeroBalanceAdjustments(budgets, zeroBalanceNames),
     currentMonthTransactions,
     summary
   );
@@ -265,7 +289,8 @@ async function calculateForecast(
   householdId: string,
   currentMonth: string,
   currentBalance: number,
-  cardById: Map<string, { type: string; closingDay: number | null; dueDay: number | null }>
+  cardById: Map<string, { type: string; closingDay: number | null; dueDay: number | null }>,
+  zeroBalanceNames: Set<string> = new Set()
 ): Promise<DashboardForecast> {
   // One wide purchase-date window covering every actual/projected row whose competence
   // can fall in months +1..+6 (same lag window the current-month projected uses).
@@ -277,12 +302,13 @@ async function calculateForecast(
     where: { householdId, date: range },
     select: summaryTransactionSelect,
   });
-  const projected = await projectedInRange(householdId, range, raw);
+  const projected = excludeZeroBalanceAdjustments(await projectedInRange(householdId, range, raw), zeroBalanceNames);
+  const actuals = excludeZeroBalanceAdjustments(raw, zeroBalanceNames);
 
   const monthly = Array.from({ length: 6 }, (_, i) => {
     const target = addMonthsToMonth(currentMonth, i + 1);
     const actual = calculateSummary(
-      raw.filter((t) => inCompetenceMonth(t.date, target, t.accountId ? cardById.get(t.accountId) : null))
+      actuals.filter((t) => inCompetenceMonth(t.date, target, t.accountId ? cardById.get(t.accountId) : null))
     );
     const proj = summarizeProjected(
       projected.filter((t) => inCompetenceMonth(new Date(`${t.date}T00:00:00Z`), target, t.account))
@@ -375,12 +401,14 @@ function calculateCategoryBreakdown(
  */
 async function getMonthlyAggregates(householdId:string, months:number, currentMonth:string): Promise<MonthlyTotals[]> {
   const { start, endExclusive } = monthWindowDateRange(currentMonth, months);
-  const [rows, accounts] = await Promise.all([
-    prisma.transaction.findMany({ where:{householdId,date:{gte:new Date(new Date(`${start}T00:00:00Z`).getTime()-92*86400000),lt:new Date(`${endExclusive}T00:00:00Z`)},type:{in:[TransactionType.INCOME,TransactionType.EXPENSE]}}, select:{date:true,type:true,amount:true,accountId:true,attachmentUrl:true} }),
+  const [rows, accounts, customCategories] = await Promise.all([
+    prisma.transaction.findMany({ where:{householdId,date:{gte:new Date(new Date(`${start}T00:00:00Z`).getTime()-92*86400000),lt:new Date(`${endExclusive}T00:00:00Z`)},type:{in:[TransactionType.INCOME,TransactionType.EXPENSE]}}, select:{date:true,type:true,amount:true,accountId:true,attachmentUrl:true,categoryName:true} }),
     prisma.account.findMany({where:{householdId},select:{id:true,type:true,closingDay:true,dueDay:true}}),
+    prisma.category.findMany({where:{householdId},select:{id:true,name:true}}),
   ]);
+  const zeroBalanceNames = zeroBalanceCategoryNames(customCategories);
   const cards=new Map(accounts.map(a=>[a.id,a])); const grouped=new Map<string,MonthlyTypeSumRow>();
-  for(const t of rows){ if(!isReportable(t)) continue; const d=cardCompetenceDate(t.date,t.accountId?cards.get(t.accountId):null); const month=`${d.getUTCFullYear()}-${String(d.getUTCMonth()+1).padStart(2,'0')}`; const key=`${month}:${t.type}`; const amt=t.amount.toNumber(); const row=grouped.get(key)??{month,type:t.type,total:'0',absTotal:'0'}; row.total=String(Number(row.total)+amt); row.absTotal=String(Number(row.absTotal)+Math.abs(amt)); grouped.set(key,row); }
+  for(const t of rows){ if(!isReportable(t)) continue; if(t.categoryName && zeroBalanceNames.has(t.categoryName)) continue; const d=cardCompetenceDate(t.date,t.accountId?cards.get(t.accountId):null); const month=`${d.getUTCFullYear()}-${String(d.getUTCMonth()+1).padStart(2,'0')}`; const key=`${month}:${t.type}`; const amt=t.amount.toNumber(); const row=grouped.get(key)??{month,type:t.type,total:'0',absTotal:'0'}; row.total=String(Number(row.total)+amt); row.absTotal=String(Number(row.absTotal)+Math.abs(amt)); grouped.set(key,row); }
   return bucketMonthlyTotals([...grouped.values()], currentMonth, months);
 }
 

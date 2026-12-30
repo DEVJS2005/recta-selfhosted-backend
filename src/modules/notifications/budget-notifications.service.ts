@@ -2,7 +2,7 @@ import { prisma } from '../../shared/db/prisma.js';
 import { NotificationType } from './notifications.schema.js';
 import { createNotification } from './notifications.service.js';
 import { CategoryName, CATEGORY_NAME_DISPLAY } from '../../shared/enums/index.js';
-import { isCustomCategoryName, toCustomCategoryId } from '../../shared/utils/categoryHelpers.js';
+import { isCustomCategoryName, isZeroBalanceCategoryName, toCustomCategoryId } from '../../shared/utils/categoryHelpers.js';
 import { calendarParts, monthRange } from '../../shared/utils/calendar-range.js';
 
 /**
@@ -19,6 +19,15 @@ export async function checkBudgetThresholds(
   // Only check expenses (budgets are for expenses)
   if (transactionType !== 'EXPENSE') {
     return;
+  }
+
+  // A "Zerar saldo" adjustment is not spending: no budget alert for it.
+  if (isCustomCategoryName(categoryName)) {
+    const custom = await prisma.category.findFirst({
+      where: { id: toCustomCategoryId(categoryName)!, householdId },
+      select: { name: true },
+    });
+    if (custom && isZeroBalanceCategoryName(custom.name)) return;
   }
 
   // Budget of the transaction's calendar month

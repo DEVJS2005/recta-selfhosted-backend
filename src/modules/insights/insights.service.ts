@@ -9,7 +9,12 @@ import { isInvoicePayment } from '../transactions/invoice-payment.js';
 import { calculateCreditCardInvoice } from '../transactions/transactions.service.js';
 import { getRecurringProjections } from '../recurring-transactions/recurring-projections.js';
 import { CategoryType, getCategoriesByType } from '../../shared/enums/index.js';
-import { isCustomCategoryName } from '../../shared/utils/categoryHelpers.js';
+import {
+  excludeZeroBalanceAdjustments,
+  isCustomCategoryName,
+  isZeroBalanceAdjustment,
+  zeroBalanceCategoryNames,
+} from '../../shared/utils/categoryHelpers.js';
 import { BadRequestError } from '../../shared/errors/index.js';
 import {
   addDays,
@@ -98,7 +103,8 @@ async function buildCashEvents(
   today: Day,
   end: Day,
   accounts: Awaited<ReturnType<typeof householdAccounts>>,
-  skipRules: Set<string> = new Set()
+  skipRules: Set<string> = new Set(),
+  zeroBalanceNames: Set<string> = new Set()
 ) {
   const liquidIds = accounts.filter((a) => LIQUID_TYPES.has(a.type) && !a.excludeFromTotal).map((a) => a.id);
   const cardAccounts = accounts.filter((a) => a.type === 'CREDIT');
@@ -123,6 +129,9 @@ async function buildCashEvents(
   const overdueIncome: CashEvent[] = [];
   for (const t of unpaid) {
     if (isInvoicePayment(t.attachmentUrl)) continue;
+    // A pending balance adjustment is not a bill/income to project: the paid one already
+    // moved the starting balance, and an unpaid one is not money owed or expected.
+    if (isZeroBalanceAdjustment(t.categoryName, zeroBalanceNames)) continue;
     const due = dbDay(t.date);
     const isIncome = t.type === 'INCOME';
     const ev: CashEvent = {
@@ -143,6 +152,7 @@ async function buildCashEvents(
   }
 
   for (const p of projections) {
+    if (isZeroBalanceAdjustment(p.categoryName, zeroBalanceNames)) continue;
     if (accountType.get(p.accountId) === 'CREDIT') continue; // lands on a future invoice
     if (!liquidIds.includes(p.accountId)) continue;
     if (skipRules.has(p.recurringTransactionId)) continue;
@@ -203,7 +213,16 @@ export async function getFinancialHealth(householdId: string, now: Day = todaySt
   // History: 3 full months before this one plus the current month.
   const month = monthOf(today);
   const historyStart = `${addMonths(month, -3)}-01`;
-  const [txs, rules, lastByAccount, recentByAccount] = await Promise.all([
+  const [categories, excludedFromPlan] = await Promise.all([customCategories(householdId), planExclusions(householdId)]);
+  // "Zerar saldo" adjustments: real balance movements, never income/spending (see
+  // categoryHelpers). Everything below reads `reportable`, so pace, unusual/small/
+  // betting, months, averages and savings all leave them out.
+  const zeroBalanceNames = zeroBalanceCategoryNames(categories);
+  // (OR with null: a bare notIn would also drop uncategorised rows in SQL.)
+  const notAdjustment = zeroBalanceNames.size
+    ? { OR: [{ categoryName: null }, { categoryName: { notIn: [...zeroBalanceNames] } }] }
+    : {};
+  const [txs, allRules, lastByAccount, recentByAccount] = await Promise.all([
     prisma.transaction.findMany({
       where: { householdId, type: { in: ['INCOME', 'EXPENSE'] }, date: { gte: utcDate(historyStart), lte: utcDate(lastDayOfMonth(today)) } },
       select: { id: true, date: true, amount: true, type: true, description: true, categoryName: true, accountId: true, paid: true, recurringTransactionId: true, attachmentUrl: true },
@@ -214,18 +233,22 @@ export async function getFinancialHealth(householdId: string, now: Day = todaySt
     }),
     prisma.transaction.groupBy({
       by: ['accountId'],
-      where: { householdId, date: { lte: utcDate(today) }, accountId: { not: null } },
+      where: { householdId, date: { lte: utcDate(today) }, accountId: { not: null }, ...notAdjustment },
       _max: { date: true },
     }),
     prisma.transaction.groupBy({
       by: ['accountId'],
-      where: { householdId, date: { gte: utcDate(addDays(today, -60)), lte: utcDate(today) }, accountId: { not: null } },
+      where: { householdId, date: { gte: utcDate(addDays(today, -60)), lte: utcDate(today) }, accountId: { not: null }, ...notAdjustment },
       _count: { _all: true },
     }),
   ]);
-  const reportable = txs.filter((t) => !isInvoicePayment(t.attachmentUrl));
+  const reportable = excludeZeroBalanceAdjustments(
+    txs.filter((t) => !isInvoicePayment(t.attachmentUrl)),
+    zeroBalanceNames
+  );
+  // A recurrence in the adjustment category is not a bill/income either.
+  const rules = excludeZeroBalanceAdjustments(allRules, zeroBalanceNames);
   const historyMonths = [addMonths(month, -3), addMonths(month, -2), addMonths(month, -1)];
-  const [categories, excludedFromPlan] = await Promise.all([customCategories(householdId), planExclusions(householdId)]);
   const customIsIncome = new Set(categories.filter((c) => c.type === 'INCOME').map((c) => c.categoryName));
   const isIncomeCategory = (name: string) => INCOME_CATEGORIES.has(name) || customIsIncome.has(name);
 
@@ -272,7 +295,7 @@ export async function getFinancialHealth(householdId: string, now: Day = todaySt
   const unconfirmedIncomeRules = new Set(
     recurringIssues.filter((r) => r.neverConfirmed && isIncomeCategory(r.categoryName)).map((r) => r.recurringTransactionId)
   );
-  const { events, overdueIncome } = await buildCashEvents(householdId, today, end, accounts, unconfirmedIncomeRules);
+  const { events, overdueIncome } = await buildCashEvents(householdId, today, end, accounts, unconfirmedIncomeRules, zeroBalanceNames);
   const projection = projectCash(startBalance, events, today, end);
 
 
@@ -321,7 +344,9 @@ export async function getFinancialHealth(householdId: string, now: Day = todaySt
   const budgets = await prisma.budget.findMany({
     where: { householdId, month: { gte: utcDate(`${month}-01`), lte: utcDate(lastDayOfMonth(today)) }, type: 'EXPENSE' },
   });
-  const budgetByCat = new Map(budgets.map((b) => [b.categoryName, b.monthlyLimit.toNumber()]));
+  const budgetByCat = new Map(
+    excludeZeroBalanceAdjustments(budgets, zeroBalanceNames).map((b) => [b.categoryName, b.monthlyLimit.toNumber()])
+  );
 
   const categoryPace = [...byCatMonth.entries()]
     .map(([categoryName, perMonth]) => {
@@ -490,14 +515,20 @@ export async function getMonthPlan(householdId: string, month: string, now: Day 
     getFinancialHealth(householdId, now),
   ]);
   const [categories, excluded] = await Promise.all([customCategories(householdId), planExclusions(householdId)]);
-  const reportable = txs.filter((t) => !isInvoicePayment(t.attachmentUrl));
+  // Adjustments leave the history/income/suggestion entirely and are not listed as a
+  // plan-excluded category either: there is nothing to plan or put back.
+  const zeroBalanceNames = zeroBalanceCategoryNames(categories);
+  const reportable = excludeZeroBalanceAdjustments(
+    txs.filter((t) => !isInvoicePayment(t.attachmentUrl)),
+    zeroBalanceNames
+  );
 
   const multiplier: Record<string, number> = { DAILY: 30, WEEKLY: 4.33, BIWEEKLY: 2, MONTHLY: 1, YEARLY: 1 / 12 };
   const customType = new Map(categories.map((c) => [c.categoryName, c.type]));
   const isIncomeCat = (name: string) => (isCustomCategoryName(name) ? customType.get(name) === 'INCOME' : INCOME_CATEGORIES.has(name));
   const recurringByCat = new Map<string, number>();
   let recurringIncome = 0;
-  for (const r of rules) {
+  for (const r of excludeZeroBalanceAdjustments(rules, zeroBalanceNames)) {
     const monthly = r.amount.toNumber() * (multiplier[r.frequency] ?? 1);
     if (isIncomeCat(r.categoryName)) recurringIncome += monthly;
     else recurringByCat.set(r.categoryName, (recurringByCat.get(r.categoryName) ?? 0) + monthly);
@@ -528,7 +559,9 @@ export async function getMonthPlan(householdId: string, month: string, now: Day 
     .filter(([categoryName]) => excluded.has(categoryName))
     .map(([categoryName, monthlyTotals]) => ({ categoryName, average: round2(mean(monthlyTotals)) }));
   for (const categoryName of excluded) {
-    if (!totals.has(categoryName)) excludedCategories.push({ categoryName, average: 0 });
+    if (!totals.has(categoryName) && !zeroBalanceNames.has(categoryName)) {
+      excludedCategories.push({ categoryName, average: 0 });
+    }
   }
   const history: CategoryHistory[] = [...totals.entries()].filter(([categoryName]) => !excluded.has(categoryName)).map(([categoryName, monthlyTotals]) => ({
     categoryName,
@@ -559,7 +592,11 @@ export async function getMonthPlan(householdId: string, month: string, now: Day 
     excludedCategories: excludedCategories.sort((a, b) => b.average - a.average),
     totals: {
       suggested: suggestion.total,
-      currentBudgets: round2([...currentBudget.entries()].filter(([c]) => !excluded.has(c)).reduce((s, [, v]) => s + v, 0)),
+      currentBudgets: round2(
+        [...currentBudget.entries()]
+          .filter(([c]) => !excluded.has(c) && !zeroBalanceNames.has(c))
+          .reduce((s, [, v]) => s + v, 0)
+      ),
       averageSpending: round2(suggestion.categories.reduce((s, c) => s + c.average, 0)),
       savings: round2(conservativeIncome - suggestion.total),
       gap: suggestion.gap,
@@ -579,9 +616,12 @@ export async function applyPlan(householdId: string, month: string, items: Array
   const monthDate = utcDate(`${month}-01`);
   const categories = await customCategories(householdId);
   const customType = new Map(categories.map((c) => [c.categoryName, c.type]));
+  const zeroBalanceNames = zeroBalanceCategoryNames(categories);
   const expenseCats = new Set<string>(getCategoriesByType(CategoryType.EXPENSE));
   for (const it of items) {
-    const ok = isCustomCategoryName(it.categoryName) ? customType.get(it.categoryName) === 'EXPENSE' : expenseCats.has(it.categoryName);
+    const ok =
+      !zeroBalanceNames.has(it.categoryName) &&
+      (isCustomCategoryName(it.categoryName) ? customType.get(it.categoryName) === 'EXPENSE' : expenseCats.has(it.categoryName));
     if (!ok) throw new BadRequestError(`Not an expense category: ${it.categoryName}`);
   }
   await prisma.$transaction(
@@ -603,12 +643,14 @@ export async function applyPlan(householdId: string, month: string, items: Array
 // ---------------------------------------------------------------------------------------------
 
 async function categoryMemory(householdId: string) {
+  const zeroBalanceNames = zeroBalanceCategoryNames(await customCategories(householdId));
   const rows = await prisma.transaction.findMany({
     where: {
       householdId,
       type: { in: ['INCOME', 'EXPENSE'] },
       description: { not: null },
-      categoryName: { notIn: ['OTHER_EXPENSES', 'OTHER_INCOME'] },
+      // Never learn (or suggest on import/recategorize) the adjustment category.
+      categoryName: { notIn: ['OTHER_EXPENSES', 'OTHER_INCOME', ...zeroBalanceNames] },
       date: { gte: utcDate(addDays(todayString(), -540)) },
     },
     select: { description: true, categoryName: true, type: true, updatedAt: true },
